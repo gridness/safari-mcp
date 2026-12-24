@@ -1,6 +1,6 @@
 [project]
 name = "safari-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "MCP server for controlling live macOS Safari via JXA and FastMCP"
 readme = "README.md"
 license = "LicenseRef-KPLNC-1.0"
