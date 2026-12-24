@@ -1,0 +1,315 @@
+// This Source Code Form is subject to the terms of the King Public
+// License No Claude, v. 1.0 (KPLNC-1.0), including Exhibit B (No Claude
+// Exclusion and Reservation of Rights), and is "Incompatible With
+// Secondary Licenses" as defined therein. If a copy of KPLNC-1.0 was not
+// distributed with this file, You can obtain one at
+// https://github.com/gridness/kplnc/blob/main/LICENSE.
+
+ObjC.import("Foundation");
+
+(() => {
+  function readStdinJson() {
+    const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+    if (!data || Number(data.length) === 0) {
+      return {};
+    }
+    const raw = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+    const text = raw ? ObjC.unwrap(raw) : "";
+    return text.trim() ? JSON.parse(text) : {};
+  }
+
+  function safeCall(fn, fallback) {
+    try {
+      const value = fn();
+      return value === undefined || value === null ? fallback : value;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function makeError(code, message) {
+    const err = new Error(message);
+    err.code = code;
+    return err;
+  }
+
+  function getBrowserWindows(safari) {
+    const windows = [];
+    const allWindows = safari.windows();
+    for (let i = 0; i < allWindows.length; i++) {
+      const win = allWindows[i];
+      let tabs;
+      try {
+        tabs = win.tabs();
+      } catch (err) {
+        if (err && Number(err.errorNumber) === -1743) {
+          throw err;
+        }
+        continue;
+      }
+      if (!tabs || tabs.length === 0) {
+        continue;
+      }
+      const winId = safeCall(() => Number(win.id()), null);
+      const winIndex = safeCall(() => Number(win.index()), i + 1);
+      if (winId === null || Number.isNaN(winId)) {
+        continue;
+      }
+      windows.push({ win, id: winId, index: winIndex, tabs });
+    }
+    windows.sort((a, b) => a.index - b.index);
+    return windows;
+  }
+
+  function requireSafariRunning(safari) {
+    if (!safari.running()) {
+      throw makeError(
+        "SAFARI_NOT_RUNNING",
+        "Safari is not running. Open Safari or call open_tab first."
+      );
+    }
+  }
+
+  function resolveWindow(safari, windowId) {
+    const windows = getBrowserWindows(safari);
+    if (windows.length === 0) {
+      throw makeError(
+        "NO_WINDOWS",
+        "Safari has no open browser windows. Call open_tab to open one."
+      );
+    }
+    if (windowId !== undefined && windowId !== null) {
+      const found = windows.find((w) => w.id === Number(windowId));
+      if (!found) {
+        throw makeError(
+          "WINDOW_NOT_FOUND",
+          `Safari window ${windowId} not found. Call tabs to inspect open windows.`
+        );
+      }
+      return found;
+    }
+    return windows[0];
+  }
+
+  function resolveTab(safari, windowId, tabIndex) {
+    const entry = resolveWindow(safari, windowId);
+    const tabs = entry.tabs;
+    let tab;
+    let resolvedIndex;
+
+    if (tabIndex !== undefined && tabIndex !== null) {
+      const idx = Number(tabIndex);
+      if (!Number.isInteger(idx) || idx < 1 || idx > tabs.length) {
+        throw makeError(
+          "TAB_NOT_FOUND",
+          `Tab index ${tabIndex} out of range (1..${tabs.length}) in window ${entry.id}.`
+        );
+      }
+      tab = tabs[idx - 1];
+      resolvedIndex = idx;
+    } else {
+      tab = safeCall(() => entry.win.currentTab(), null);
+      if (!tab) {
+        tab = tabs[0];
+      }
+      resolvedIndex = safeCall(() => Number(tab.index()), 1);
+    }
+
+    return {
+      win: entry.win,
+      window_id: entry.id,
+      tab,
+      tab_index: resolvedIndex,
+      title: String(safeCall(() => tab.name(), "")),
+      url: String(safeCall(() => tab.url(), "")),
+    };
+  }
+
+  function listTabs(safari) {
+    if (!safari.running()) {
+      return { running: false, windows: [] };
+    }
+    const windows = getBrowserWindows(safari);
+    const result = windows.map((entry, idx) => {
+      const current = safeCall(() => entry.win.currentTab(), null);
+      const currentIdx = current ? safeCall(() => Number(current.index()), -1) : -1;
+      const tabItems = entry.tabs.map((tab, tIdx) => {
+        const tabIndex = safeCall(() => Number(tab.index()), tIdx + 1);
+        return {
+          tab_index: tabIndex,
+          active: tabIndex === currentIdx,
+          title: String(safeCall(() => tab.name(), "")),
+          url: String(safeCall(() => tab.url(), "")),
+        };
+      });
+      return {
+        window_id: entry.id,
+        frontmost: idx === 0,
+        tabs: tabItems,
+      };
+    });
+    return { running: true, windows: result };
+  }
+
+  function openTab(safari, payload) {
+    const url = payload.url || "about:blank";
+    const activate = payload.activate !== false;
+    const requestedWinId = payload.window_id;
+
+    if (!safari.running()) {
+      safari.launch();
+    }
+
+    const windows = getBrowserWindows(safari);
+    if (windows.length === 0 || payload.new_window === true) {
+      const doc = safari.Document({ url });
+      doc.make();
+      let opened = [];
+      for (let attempt = 0; attempt < 40; attempt++) {
+        opened = getBrowserWindows(safari);
+        if (opened.length > 0) {
+          break;
+        }
+        delay(0.05);
+      }
+      if (opened.length === 0) {
+        throw makeError("OPEN_FAILED", "Created Safari document, but no browser window appeared.");
+      }
+      const winEntry = opened[0];
+      const tab = safeCall(() => winEntry.win.currentTab(), winEntry.tabs[0]);
+      return {
+        window_id: winEntry.id,
+        tab_index: safeCall(() => Number(tab.index()), 1),
+        title: String(safeCall(() => tab.name(), "")),
+        url: String(safeCall(() => tab.url(), url)),
+      };
+    }
+
+    const entry = resolveWindow(safari, requestedWinId);
+    const newTab = safari.Tab({ url });
+    entry.win.tabs.push(newTab);
+    const updatedTabs = entry.win.tabs();
+    const created = updatedTabs[updatedTabs.length - 1];
+    if (activate) {
+      entry.win.currentTab = created;
+    }
+    return {
+      window_id: entry.id,
+      tab_index: safeCall(() => Number(created.index()), updatedTabs.length),
+      title: String(safeCall(() => created.name(), "")),
+      url: String(safeCall(() => created.url(), url)),
+    };
+  }
+
+  function focusTab(safari, payload) {
+    requireSafariRunning(safari);
+    const target = resolveTab(safari, payload.window_id, payload.tab_index);
+    target.win.currentTab = target.tab;
+    try {
+      target.win.index = 1;
+    } catch (_) {
+      // Some macOS Spaces configurations ignore direct window z-index writes.
+    }
+    if (payload.bring_to_front !== false) {
+      safari.activate();
+    }
+    return {
+      window_id: target.window_id,
+      tab_index: target.tab_index,
+      title: String(safeCall(() => target.tab.name(), target.title)),
+      url: String(safeCall(() => target.tab.url(), target.url)),
+    };
+  }
+
+  function closeTab(safari, payload) {
+    requireSafariRunning(safari);
+    const target = resolveTab(safari, payload.window_id, payload.tab_index);
+    const info = {
+      closed: true,
+      window_id: target.window_id,
+      tab_index: target.tab_index,
+      title: target.title,
+      url: target.url,
+    };
+    target.tab.close();
+    return info;
+  }
+
+  function navigateUrl(safari, payload) {
+    requireSafariRunning(safari);
+    const target = resolveTab(safari, payload.window_id, payload.tab_index);
+    target.tab.url = payload.url;
+    return {
+      window_id: target.window_id,
+      tab_index: target.tab_index,
+      url: payload.url,
+      title: String(safeCall(() => target.tab.name(), "")),
+    };
+  }
+
+  function getTabInfo(safari, payload) {
+    requireSafariRunning(safari);
+    const target = resolveTab(safari, payload.window_id, payload.tab_index);
+    return {
+      window_id: target.window_id,
+      tab_index: target.tab_index,
+      title: target.title,
+      url: target.url,
+    };
+  }
+
+  function runJs(safari, payload) {
+    requireSafariRunning(safari);
+    const target = resolveTab(safari, payload.window_id, payload.tab_index);
+    const raw = safari.doJavaScript(payload.code, { in: target.tab });
+    return {
+      window_id: target.window_id,
+      tab_index: target.tab_index,
+      title: String(safeCall(() => target.tab.name(), target.title)),
+      url: String(safeCall(() => target.tab.url(), target.url)),
+      result: raw === undefined ? null : raw,
+    };
+  }
+
+  try {
+    const payload = readStdinJson();
+    const safari = Application("Safari");
+    const action = payload.action;
+    let data;
+
+    switch (action) {
+      case "list_tabs":
+        data = listTabs(safari);
+        break;
+      case "open_tab":
+        data = openTab(safari, payload);
+        break;
+      case "focus_tab":
+        data = focusTab(safari, payload);
+        break;
+      case "close_tab":
+        data = closeTab(safari, payload);
+        break;
+      case "navigate_url":
+        data = navigateUrl(safari, payload);
+        break;
+      case "get_tab_info":
+        data = getTabInfo(safari, payload);
+        break;
+      case "run_js":
+        data = runJs(safari, payload);
+        break;
+      default:
+        throw makeError("UNKNOWN_ACTION", `Unknown bridge action: ${action}`);
+    }
+
+    return JSON.stringify({ ok: true, data });
+  } catch (err) {
+    return JSON.stringify({
+      ok: false,
+      code: err && err.code ? String(err.code) : null,
+      errorNumber: err && err.errorNumber !== undefined ? Number(err.errorNumber) : null,
+      error: err && err.message ? String(err.message) : String(err),
+    });
+  }
+})();
