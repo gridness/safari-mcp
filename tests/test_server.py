@@ -16,8 +16,15 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
+from safari_mcp.policy import RESPECT_SCREEN_TIME_ENV
 from safari_mcp.safari import SafariClient
 from safari_mcp.server import create_server
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_screen_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(RESPECT_SCREEN_TIME_ENV, "false")
+
 
 EXPECTED_TOOLS = {
     "tabs",

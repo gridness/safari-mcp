@@ -22,13 +22,17 @@ from typing import Any, Literal
 
 from PIL import Image as PILImage
 
-from safari_mcp.policy import is_eval_js_allowed, match_blocked_domain
+from safari_mcp.policy import is_eval_js_allowed, match_block_rule
 
 BridgeRunner = Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]
 
 
 class SafariError(RuntimeError):
     """Actionable error raised when controlling Safari fails."""
+
+
+class BlockedDomainError(SafariError):
+    """Raised when access to a URL is blocked by policy or macOS Screen Time."""
 
 
 def _load_asset_text(filename: str) -> str:
@@ -231,10 +235,14 @@ class SafariClient:
         return response["data"]
 
     def _assert_url_allowed(self, url: str) -> None:
-        rule = match_blocked_domain(url)
+        rule = match_block_rule(url)
         if rule:
-            raise SafariError(
-                f"Access blocked by SAFARI_MCP_BLOCKED_DOMAINS rule '{rule}' for URL: {url}"
+            if rule.source == "screen_time":
+                raise BlockedDomainError(
+                    f"Access blocked by macOS Screen Time rule '{rule.display}' for URL: {url}"
+                )
+            raise BlockedDomainError(
+                f"Access blocked by SAFARI_MCP_BLOCKED_DOMAINS rule '{rule.display}' for URL: {url}"
             )
 
     async def _assert_tab_allowed(
@@ -253,7 +261,7 @@ class SafariClient:
         data = await self._runner({"action": "list_tabs"}, 15.0)
         for win in data.get("windows", []):
             for tab in win.get("tabs", []):
-                rule = match_blocked_domain(tab.get("url", ""))
+                rule = match_block_rule(tab.get("url", ""))
                 tab["blocked"] = rule is not None
         return data
 
@@ -576,7 +584,7 @@ class SafariClient:
             except SafariError as exc:
                 msg = str(exc)
                 fatal = (
-                    "SAFARI_MCP_BLOCKED_DOMAINS" in msg
+                    isinstance(exc, BlockedDomainError)
                     or "Allow JavaScript from Apple Events" in msg
                     or "Automation permission" in msg
                 )

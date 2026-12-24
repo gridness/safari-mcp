@@ -74,7 +74,8 @@ uv run safari-mcp
 
 ## Guardrails (Environment Variables)
 
-- **`SAFARI_MCP_BLOCKED_DOMAINS`**: comma/space-separated domains (matches subdomains too, e.g. `chase.com` blocks `secure.chase.com`). Refuses opening, navigating, reading, clicking, screenshotting, or evaluating JS on matching URLs.
+- **macOS Screen Time (enabled by default):** live-reads blocked websites from `/Library/Managed Preferences/<user>/com.apple.familycontrols.contentfilter.plist` (`filterDenyList` / `filterBlacklist`) with zero extra permissions. Whole-domain entries block subdomains too; path-specific entries (`host/path`) match only that path prefix. Set `SAFARI_MCP_RESPECT_SCREEN_TIME=false` to disable.
+- **`SAFARI_MCP_BLOCKED_DOMAINS`**: additional comma/space-separated domains (merged with Screen Time rules, matches subdomains too, e.g. `chase.com` blocks `secure.chase.com`). Refuses opening, navigating, reading, clicking, screenshotting, or evaluating JS on matching URLs.
 - **`SAFARI_MCP_ALLOW_EVAL_JS`**: set to `false` (`0`, `no`, `off`) to disable `eval_js`.
 - Password inputs (`<input type="password">`) are always masked as `••••` in `snapshot` and `fill` responses.
 

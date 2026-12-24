@@ -11,13 +11,21 @@ from __future__ import annotations
 
 import io
 import json
+import plistlib
+from pathlib import Path
 from typing import Any
 
 import pytest
 from PIL import Image as PILImage
 
-from safari_mcp.policy import ALLOW_EVAL_JS_ENV, BLOCKED_DOMAINS_ENV
+from safari_mcp.policy import (
+    ALLOW_EVAL_JS_ENV,
+    BLOCKED_DOMAINS_ENV,
+    RESPECT_SCREEN_TIME_ENV,
+    SCREEN_TIME_PLIST_ENV,
+)
 from safari_mcp.safari import (
+    BlockedDomainError,
     SafariClient,
     SafariError,
     _resize_image,
@@ -25,6 +33,11 @@ from safari_mcp.safari import (
     format_snapshot,
     normalize_navigation_url,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_screen_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(RESPECT_SCREEN_TIME_ENV, "false")
 
 
 def test_normalize_navigation_url() -> None:
@@ -158,13 +171,81 @@ async def test_blocked_domain_prevents_dom_and_open(monkeypatch: pytest.MonkeyPa
 
     client = SafariClient(runner=runner)
 
-    with pytest.raises(SafariError, match="SAFARI_MCP_BLOCKED_DOMAINS"):
+    with pytest.raises(BlockedDomainError, match="SAFARI_MCP_BLOCKED_DOMAINS"):
         await client.open_tab("https://secret.bank/login")
     assert calls == []
 
-    with pytest.raises(SafariError, match="SAFARI_MCP_BLOCKED_DOMAINS"):
+    with pytest.raises(BlockedDomainError, match="SAFARI_MCP_BLOCKED_DOMAINS"):
         await client.snapshot()
     assert calls == ["get_tab_info"]
+
+
+async def test_screen_time_blocks_domain_and_path_live(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    plist_file = tmp_path / "com.apple.familycontrols.contentfilter.plist"
+    plist_file.write_bytes(
+        plistlib.dumps(
+            {
+                "filterDenyList": [
+                    "https://distraction.example",
+                    "https://forum.example/blocked-section/",
+                ]
+            }
+        )
+    )
+    monkeypatch.setenv(RESPECT_SCREEN_TIME_ENV, "true")
+    monkeypatch.setenv(SCREEN_TIME_PLIST_ENV, str(plist_file))
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if payload["action"] == "list_tabs":
+            return {
+                "running": True,
+                "windows": [
+                    {
+                        "window_id": 1,
+                        "frontmost": True,
+                        "tabs": [
+                            {
+                                "tab_index": 1,
+                                "active": True,
+                                "title": "Allowed",
+                                "url": "https://forum.example/general",
+                            },
+                            {
+                                "tab_index": 2,
+                                "active": False,
+                                "title": "Blocked Path",
+                                "url": "https://forum.example/blocked-section/thread/1",
+                            },
+                            {
+                                "tab_index": 3,
+                                "active": False,
+                                "title": "Blocked Site",
+                                "url": "https://m.distraction.example/",
+                            },
+                        ],
+                    }
+                ],
+            }
+        if payload["action"] == "open_tab":
+            return {"window_id": 1, "tab_index": 4, "title": "", "url": payload["url"]}
+        raise AssertionError(payload)
+
+    client = SafariClient(runner=runner)
+    listed = await client.list_tabs()
+    tabs = listed["windows"][0]["tabs"]
+    assert [t["blocked"] for t in tabs] == [False, True, True]
+
+    with pytest.raises(BlockedDomainError, match="macOS Screen Time"):
+        await client.open_tab("https://distraction.example/feed")
+
+    with pytest.raises(BlockedDomainError, match="macOS Screen Time"):
+        await client.open_tab("https://forum.example/blocked-section/new")
+
+    opened = await client.open_tab("https://forum.example/general")
+    assert opened["url"] == "https://forum.example/general"
 
 
 async def test_eval_js_falls_back_from_expression_to_statements() -> None:
