@@ -7,4 +7,4 @@
 
 """MCP server for controlling live macOS Safari via JXA and FastMCP."""
 
-__version__ = "0.1.1"  # x-release-please-version
+__version__ = "0.1.2"  # x-release-please-version

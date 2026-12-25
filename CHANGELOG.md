@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/gridness/safari-mcp/compare/v0.1.1...v0.1.2) (2026-12-25)
+
+
+### Features
+
+* add rich interactions, devtools, visual captures, downloads, and guardrails ([e77f68f](https://github.com/gridness/safari-mcp/commit/e77f68f13374e13772ab1dff5b521eb27d077290))
+
 ## [0.1.1](https://github.com/gridness/safari-mcp/compare/v0.1.0...v0.1.1) (2026-12-24)
 
 
