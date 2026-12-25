@@ -5,7 +5,7 @@
 # distributed with this file, You can obtain one at
 # https://github.com/gridness/kplnc/blob/main/LICENSE.
 
-"""Unit tests for domain blocklist, macOS Screen Time, and eval_js policy."""
+"""Unit tests for domain allow/blocklist, Screen Time, read-only, and eval_js policy."""
 
 from __future__ import annotations
 
@@ -15,19 +15,31 @@ from pathlib import Path
 
 from safari_mcp.policy import (
     ALLOW_EVAL_JS_ENV,
+    ALLOWED_DOMAINS_ENV,
     BLOCKED_DOMAINS_ENV,
+    MAX_DOWNLOAD_MB_ENV,
+    MAX_UPLOAD_MB_ENV,
+    READ_ONLY_ENV,
+    REDACT_BLOCKED_TABS_ENV,
     RESPECT_SCREEN_TIME_ENV,
     SCREEN_TIME_PLIST_ENV,
     BlockRule,
+    check_url_restriction,
+    get_allowed_domains,
     get_block_rules,
     get_blocked_domains,
+    get_max_download_bytes,
+    get_max_upload_bytes,
     is_eval_js_allowed,
+    is_read_only,
     is_screen_time_enabled,
+    is_url_blocked_by_allowlist,
     load_screen_time_rules,
     match_block_rule,
     match_blocked_domain,
     normalize_domain,
     parse_block_rule,
+    should_redact_blocked_tabs,
 )
 
 
@@ -168,3 +180,47 @@ def test_eval_js_policy() -> None:
     assert is_eval_js_allowed({ALLOW_EVAL_JS_ENV: "0"}) is False
     assert is_eval_js_allowed({ALLOW_EVAL_JS_ENV: "off"}) is False
     assert is_eval_js_allowed({ALLOW_EVAL_JS_ENV: "NO"}) is False
+
+
+def test_allowlist_and_blocklist_precedence() -> None:
+    env = {
+        ALLOWED_DOMAINS_ENV: "docs.python.org, *.example.com",
+        BLOCKED_DOMAINS_ENV: "secret.example.com",
+        RESPECT_SCREEN_TIME_ENV: "false",
+    }
+    assert get_allowed_domains(env) == ("docs.python.org", "example.com")
+    assert is_url_blocked_by_allowlist("https://docs.python.org/3/", env=env) is False
+    assert is_url_blocked_by_allowlist("https://app.example.com/", env=env) is False
+    assert is_url_blocked_by_allowlist("about:blank", env=env) is False
+    assert is_url_blocked_by_allowlist("https://evil.org/", env=env) is True
+    assert is_url_blocked_by_allowlist("file:///etc/passwd", env=env) is True
+
+    # Blocklist takes precedence over allowlist
+    assert check_url_restriction("https://secret.example.com/vault", env=env) == (
+        "env",
+        "secret.example.com",
+    )
+    assert check_url_restriction("https://evil.org/", env=env) == (
+        "allowlist",
+        "docs.python.org, example.com",
+    )
+    assert check_url_restriction("https://app.example.com/", env=env) is None
+
+
+def test_read_only_redact_and_size_limits() -> None:
+    assert is_read_only({}) is False
+    assert is_read_only({READ_ONLY_ENV: "true"}) is True
+    assert is_read_only({READ_ONLY_ENV: "1"}) is True
+    assert is_read_only({READ_ONLY_ENV: "false"}) is False
+
+    assert should_redact_blocked_tabs({}) is False
+    assert should_redact_blocked_tabs({REDACT_BLOCKED_TABS_ENV: "yes"}) is True
+
+    assert get_max_upload_bytes({}) == 25 * 1024 * 1024
+    assert get_max_upload_bytes({MAX_UPLOAD_MB_ENV: "5"}) == 5 * 1024 * 1024
+    assert get_max_upload_bytes({MAX_UPLOAD_MB_ENV: "999"}) == 100 * 1024 * 1024
+    assert get_max_upload_bytes({MAX_UPLOAD_MB_ENV: "invalid"}) == 25 * 1024 * 1024
+
+    assert get_max_download_bytes({}) == 50 * 1024 * 1024
+    assert get_max_download_bytes({MAX_DOWNLOAD_MB_ENV: "10"}) == 10 * 1024 * 1024
+    assert get_max_download_bytes({MAX_DOWNLOAD_MB_ENV: "500"}) == 200 * 1024 * 1024

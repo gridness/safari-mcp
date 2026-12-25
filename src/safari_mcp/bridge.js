@@ -125,6 +125,15 @@ ObjC.import("Foundation");
     };
   }
 
+  function normalizeBounds(raw) {
+    return {
+      x: Math.round(Number(raw.x || 0)),
+      y: Math.round(Number(raw.y || 0)),
+      width: Math.round(Number(raw.width || 0)),
+      height: Math.round(Number(raw.height || 0)),
+    };
+  }
+
   function listTabs(safari) {
     if (!safari.running()) {
       return { running: false, windows: [] };
@@ -221,6 +230,24 @@ ObjC.import("Foundation");
     };
   }
 
+  function switchTabSilent(safari, payload) {
+    requireSafariRunning(safari);
+    const entry = resolveWindow(safari, payload.window_id);
+    const current = safeCall(() => entry.win.currentTab(), null);
+    const prevIdx = current ? safeCall(() => Number(current.index()), 1) : 1;
+    const target = resolveTab(safari, entry.id, payload.tab_index);
+    if (target.tab_index !== prevIdx) {
+      target.win.currentTab = target.tab;
+    }
+    return {
+      window_id: target.window_id,
+      previous_tab_index: prevIdx,
+      tab_index: target.tab_index,
+      title: String(safeCall(() => target.tab.name(), target.title)),
+      url: String(safeCall(() => target.tab.url(), target.url)),
+    };
+  }
+
   function closeTab(safari, payload) {
     requireSafariRunning(safari);
     const target = resolveTab(safari, payload.window_id, payload.tab_index);
@@ -233,6 +260,87 @@ ObjC.import("Foundation");
     };
     target.tab.close();
     return info;
+  }
+
+  function closeTabs(safari, payload) {
+    requireSafariRunning(safari);
+    const targets = Array.isArray(payload.targets) ? payload.targets : [];
+    const byWindow = new Map();
+    for (let i = 0; i < targets.length; i++) {
+      const item = targets[i];
+      const wid = Number(item.window_id);
+      const tidx = Number(item.tab_index);
+      if (!Number.isInteger(wid) || !Number.isInteger(tidx) || tidx < 1) {
+        continue;
+      }
+      if (!byWindow.has(wid)) {
+        byWindow.set(wid, new Set());
+      }
+      byWindow.get(wid).add(tidx);
+    }
+
+    const closed = [];
+    for (const [wid, idxSet] of byWindow.entries()) {
+      const sorted = Array.from(idxSet).sort((a, b) => b - a);
+      for (let i = 0; i < sorted.length; i++) {
+        const tidx = sorted[i];
+        let target;
+        try {
+          target = resolveTab(safari, wid, tidx);
+        } catch (_) {
+          continue;
+        }
+        closed.push({
+          window_id: target.window_id,
+          tab_index: target.tab_index,
+          title: target.title,
+          url: target.url,
+        });
+        target.tab.close();
+      }
+    }
+
+    return {
+      closed_count: closed.length,
+      closed,
+    };
+  }
+
+  function getWindowBounds(safari, payload) {
+    requireSafariRunning(safari);
+    const entry = resolveWindow(safari, payload.window_id);
+    const bounds = safeCall(() => entry.win.bounds(), null);
+    if (!bounds) {
+      throw makeError("BOUNDS_FAILED", `Could not read bounds for Safari window ${entry.id}.`);
+    }
+    return {
+      window_id: entry.id,
+      bounds: normalizeBounds(bounds),
+    };
+  }
+
+  function setWindowBounds(safari, payload) {
+    requireSafariRunning(safari);
+    const entry = resolveWindow(safari, payload.window_id);
+    const current = normalizeBounds(safeCall(() => entry.win.bounds(), { x: 0, y: 25, width: 1280, height: 800 }));
+    const next = {
+      x: payload.x !== undefined && payload.x !== null ? Math.round(Number(payload.x)) : current.x,
+      y: payload.y !== undefined && payload.y !== null ? Math.round(Number(payload.y)) : current.y,
+      width:
+        payload.width !== undefined && payload.width !== null
+          ? Math.max(200, Math.round(Number(payload.width)))
+          : current.width,
+      height:
+        payload.height !== undefined && payload.height !== null
+          ? Math.max(200, Math.round(Number(payload.height)))
+          : current.height,
+    };
+    entry.win.bounds = next;
+    const after = normalizeBounds(safeCall(() => entry.win.bounds(), next));
+    return {
+      window_id: entry.id,
+      bounds: after,
+    };
   }
 
   function navigateUrl(safari, payload) {
@@ -287,8 +395,20 @@ ObjC.import("Foundation");
       case "focus_tab":
         data = focusTab(safari, payload);
         break;
+      case "switch_tab_silent":
+        data = switchTabSilent(safari, payload);
+        break;
       case "close_tab":
         data = closeTab(safari, payload);
+        break;
+      case "close_tabs":
+        data = closeTabs(safari, payload);
+        break;
+      case "get_window_bounds":
+        data = getWindowBounds(safari, payload);
+        break;
+      case "set_window_bounds":
+        data = setWindowBounds(safari, payload);
         break;
       case "navigate_url":
         data = navigateUrl(safari, payload);

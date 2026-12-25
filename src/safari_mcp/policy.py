@@ -5,7 +5,7 @@
 # distributed with this file, You can obtain one at
 # https://github.com/gridness/kplnc/blob/main/LICENSE.
 
-"""Security policy helpers: domain blocklist, macOS Screen Time, and eval_js controls."""
+"""Security policy helpers: domain allow/blocklist, Screen Time, read-only, and eval_js controls."""
 
 from __future__ import annotations
 
@@ -20,11 +20,17 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 BLOCKED_DOMAINS_ENV = "SAFARI_MCP_BLOCKED_DOMAINS"
+ALLOWED_DOMAINS_ENV = "SAFARI_MCP_ALLOWED_DOMAINS"
 ALLOW_EVAL_JS_ENV = "SAFARI_MCP_ALLOW_EVAL_JS"
 RESPECT_SCREEN_TIME_ENV = "SAFARI_MCP_RESPECT_SCREEN_TIME"
 SCREEN_TIME_PLIST_ENV = "SAFARI_MCP_SCREEN_TIME_PLIST"
+READ_ONLY_ENV = "SAFARI_MCP_READ_ONLY"
+REDACT_BLOCKED_TABS_ENV = "SAFARI_MCP_REDACT_BLOCKED_TABS"
+MAX_UPLOAD_MB_ENV = "SAFARI_MCP_MAX_UPLOAD_MB"
+MAX_DOWNLOAD_MB_ENV = "SAFARI_MCP_MAX_DOWNLOAD_MB"
 
 _FALSY_VALUES = frozenset({"0", "false", "no", "off"})
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 
 # Cache keyed by resolved plist path -> ((mtime_ns, size), parsed rules)
 _PLIST_CACHE: dict[Path, tuple[tuple[int, int], tuple[BlockRule, ...]]] = {}
@@ -32,7 +38,7 @@ _PLIST_CACHE: dict[Path, tuple[tuple[int, int], tuple[BlockRule, ...]]] = {}
 
 @dataclass(frozen=True, slots=True)
 class BlockRule:
-    """A normalized URL blocking rule matching a host (and optional path prefix)."""
+    """A normalized URL rule matching a host (and optional path prefix)."""
 
     host: str
     path_prefix: str = ""
@@ -99,10 +105,7 @@ def parse_block_rule(
     return BlockRule(host=host, path_prefix=path_prefix, source=source)
 
 
-def get_blocked_domains(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    """Read blocked domain rules from SAFARI_MCP_BLOCKED_DOMAINS."""
-    source = os.environ if env is None else env
-    raw = source.get(BLOCKED_DOMAINS_ENV, "")
+def _parse_domain_list(raw: str) -> tuple[str, ...]:
     if not raw.strip():
         return ()
     seen: list[str] = []
@@ -113,11 +116,75 @@ def get_blocked_domains(env: Mapping[str, str] | None = None) -> tuple[str, ...]
     return tuple(seen)
 
 
+def get_blocked_domains(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Read blocked domain rules from SAFARI_MCP_BLOCKED_DOMAINS."""
+    source = os.environ if env is None else env
+    return _parse_domain_list(source.get(BLOCKED_DOMAINS_ENV, ""))
+
+
+def get_allowed_domains(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Read allowlisted domain rules from SAFARI_MCP_ALLOWED_DOMAINS."""
+    source = os.environ if env is None else env
+    return _parse_domain_list(source.get(ALLOWED_DOMAINS_ENV, ""))
+
+
+def get_allow_rules(env: Mapping[str, str] | None = None) -> tuple[BlockRule, ...]:
+    """Return normalized allowlist rules from SAFARI_MCP_ALLOWED_DOMAINS."""
+    return tuple(
+        BlockRule(host=domain, path_prefix="", source="allowlist")
+        for domain in get_allowed_domains(env)
+    )
+
+
 def is_screen_time_enabled(env: Mapping[str, str] | None = None) -> bool:
     """Return True unless SAFARI_MCP_RESPECT_SCREEN_TIME is explicitly disabled."""
     source = os.environ if env is None else env
     raw = source.get(RESPECT_SCREEN_TIME_ENV, "true").strip().lower()
     return raw not in _FALSY_VALUES
+
+
+def is_read_only(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when SAFARI_MCP_READ_ONLY is enabled."""
+    source = os.environ if env is None else env
+    raw = source.get(READ_ONLY_ENV, "").strip().lower()
+    return raw in _TRUTHY_VALUES
+
+
+def should_redact_blocked_tabs(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when SAFARI_MCP_REDACT_BLOCKED_TABS is enabled."""
+    source = os.environ if env is None else env
+    raw = source.get(REDACT_BLOCKED_TABS_ENV, "").strip().lower()
+    return raw in _TRUTHY_VALUES
+
+
+def _parse_mb_limit(
+    env_name: str,
+    *,
+    default_mb: float,
+    min_mb: float,
+    max_mb: float,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    source = os.environ if env is None else env
+    raw = source.get(env_name, "").strip()
+    mb = default_mb
+    if raw:
+        try:
+            mb = float(raw)
+        except ValueError:
+            mb = default_mb
+    clamped = max(min_mb, min(mb, max_mb))
+    return int(clamped * 1024 * 1024)
+
+
+def get_max_upload_bytes(env: Mapping[str, str] | None = None) -> int:
+    """Maximum total upload size in bytes (SAFARI_MCP_MAX_UPLOAD_MB, default 25 MB)."""
+    return _parse_mb_limit(MAX_UPLOAD_MB_ENV, default_mb=25.0, min_mb=1.0, max_mb=100.0, env=env)
+
+
+def get_max_download_bytes(env: Mapping[str, str] | None = None) -> int:
+    """Maximum download size in bytes (SAFARI_MCP_MAX_DOWNLOAD_MB, default 50 MB)."""
+    return _parse_mb_limit(MAX_DOWNLOAD_MB_ENV, default_mb=50.0, min_mb=1.0, max_mb=200.0, env=env)
 
 
 def _default_screen_time_plist_paths(env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
@@ -250,6 +317,37 @@ def match_blocked_domain(
         return matched.display if matched else None
     matched = match_block_rule(url)
     return matched.display if matched else None
+
+
+def is_url_blocked_by_allowlist(
+    url: str,
+    allow_rules: Iterable[BlockRule] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True if an allowlist is configured and URL does not match it."""
+    rules = tuple(get_allow_rules(env) if allow_rules is None else allow_rules)
+    if not rules:
+        return False
+    cleaned = (url or "").strip()
+    if not cleaned or cleaned.lower().startswith("about:"):
+        return False
+    return not any(rule.matches(cleaned) for rule in rules)
+
+
+def check_url_restriction(
+    url: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str] | None:
+    """Return (source, detail) if URL is disallowed by blocklist, Screen Time, or allowlist."""
+    rule = match_block_rule(url, env=env)
+    if rule is not None:
+        return (rule.source, rule.display)
+    allow_rules = get_allow_rules(env)
+    if allow_rules and is_url_blocked_by_allowlist(url, allow_rules, env=env):
+        return ("allowlist", ", ".join(r.display for r in allow_rules))
+    return None
 
 
 def is_eval_js_allowed(env: Mapping[str, str] | None = None) -> bool:

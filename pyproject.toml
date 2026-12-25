@@ -11,7 +11,9 @@ authors = [
 ]
 keywords = ["mcp", "safari", "macos", "automation", "fastmcp", "jxa"]
 dependencies = [
+    "beautifulsoup4>=4.12.0",
     "fastmcp>=2.0.0",
+    "markdownify>=1.1.0",
     "pillow>=11.0.0",
 ]
 

@@ -5,10 +5,11 @@
 # distributed with this file, You can obtain one at
 # https://github.com/gridness/kplnc/blob/main/LICENSE.
 
-"""Unit tests for SafariClient using an in-memory mock bridge runner."""
+"""Unit tests for SafariClient using in-memory mock bridge and capture runners."""
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import plistlib
@@ -20,12 +21,17 @@ from PIL import Image as PILImage
 
 from safari_mcp.policy import (
     ALLOW_EVAL_JS_ENV,
+    ALLOWED_DOMAINS_ENV,
     BLOCKED_DOMAINS_ENV,
+    MAX_UPLOAD_MB_ENV,
+    READ_ONLY_ENV,
+    REDACT_BLOCKED_TABS_ENV,
     RESPECT_SCREEN_TIME_ENV,
     SCREEN_TIME_PLIST_ENV,
 )
 from safari_mcp.safari import (
     BlockedDomainError,
+    ReadOnlyModeError,
     SafariClient,
     SafariError,
     _resize_image,
@@ -38,6 +44,13 @@ from safari_mcp.safari import (
 @pytest.fixture(autouse=True)
 def _isolate_host_screen_time(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(RESPECT_SCREEN_TIME_ENV, "false")
+
+
+def _png_bytes(width: int, height: int, color: tuple[int, int, int, int]) -> bytes:
+    img = PILImage.new("RGBA", (width, height), color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def test_normalize_navigation_url() -> None:
@@ -66,6 +79,9 @@ def test_format_snapshot() -> None:
         "title": "Demo App",
         "url": "https://demo.example.com/",
         "readyState": "complete",
+        "scope": "main",
+        "viewportOnly": True,
+        "query": "email",
         "scroll": {"x": 0, "y": 100, "height": 2000, "viewportWidth": 1280, "viewportHeight": 800},
         "totalElements": 3,
         "truncatedElements": True,
@@ -93,6 +109,9 @@ def test_format_snapshot() -> None:
     text = format_snapshot(snap, window_id=42, tab_index=1)
     assert "Page: Demo App" in text
     assert "window_id=42 tab_index=1" in text
+    assert "scope=main" in text
+    assert "viewport_only=true" in text
+    assert 'query="email"' in text
     assert "Cross-origin iframes" in text
     assert "js.stripe.com" in text
     assert "(2 of 3 shown)" in text
@@ -102,10 +121,7 @@ def test_format_snapshot() -> None:
 
 
 def test_resize_image_downscales_and_converts() -> None:
-    src = PILImage.new("RGBA", (2400, 1200), (20, 40, 80, 255))
-    buf = io.BytesIO()
-    src.save(buf, format="PNG")
-    raw = buf.getvalue()
+    raw = _png_bytes(2400, 1200, (20, 40, 80, 255))
 
     jpeg_bytes = _resize_image(raw, max_width=1200, image_format="jpeg", quality=80)
     with PILImage.open(io.BytesIO(jpeg_bytes)) as out:
@@ -118,7 +134,7 @@ def test_resize_image_downscales_and_converts() -> None:
         assert out.size == (600, 300)
 
 
-async def test_list_tabs_marks_blocked_domains(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_list_tabs_filtering_and_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(BLOCKED_DOMAINS_ENV, "bank.example.com")
 
     async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -133,14 +149,20 @@ async def test_list_tabs_marks_blocked_domains(monkeypatch: pytest.MonkeyPatch) 
                         {
                             "tab_index": 1,
                             "active": True,
-                            "title": "Docs",
-                            "url": "https://docs.python.org",
+                            "title": "Python Docs",
+                            "url": "https://docs.python.org/3/",
                         },
                         {
                             "tab_index": 2,
                             "active": False,
-                            "title": "Bank",
+                            "title": "Secret Bank",
                             "url": "https://login.bank.example.com",
+                        },
+                        {
+                            "tab_index": 3,
+                            "active": False,
+                            "title": "GitHub PR",
+                            "url": "https://github.com/gridness/safari-mcp",
                         },
                     ],
                 }
@@ -150,11 +172,28 @@ async def test_list_tabs_marks_blocked_domains(monkeypatch: pytest.MonkeyPatch) 
     client = SafariClient(runner=runner)
     res = await client.list_tabs()
     tabs = res["windows"][0]["tabs"]
-    assert tabs[0]["blocked"] is False
-    assert tabs[1]["blocked"] is True
+    assert [t["blocked"] for t in tabs] == [False, True, False]
+
+    # Filter by domain and query
+    gh = await client.list_tabs(domain="github.com")
+    assert [t["tab_index"] for t in gh["windows"][0]["tabs"]] == [3]
+
+    py = await client.list_tabs(query="python")
+    assert [t["tab_index"] for t in py["windows"][0]["tabs"]] == [1]
+
+    # Redact blocked tabs
+    monkeypatch.setenv(REDACT_BLOCKED_TABS_ENV, "true")
+    redacted = await client.list_tabs()
+    blocked_tab = redacted["windows"][0]["tabs"][1]
+    assert blocked_tab["blocked"] is True
+    assert blocked_tab["title"] == "[Blocked]"
+    assert blocked_tab["url"] == ""
+    # Redacted tabs must not leak via query filter
+    leaked = await client.list_tabs(query="Secret Bank")
+    assert leaked["windows"] == []
 
 
-async def test_blocked_domain_prevents_dom_and_open(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_blocked_and_allowlisted_domains(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(BLOCKED_DOMAINS_ENV, "secret.bank")
     calls: list[str] = []
 
@@ -178,6 +217,134 @@ async def test_blocked_domain_prevents_dom_and_open(monkeypatch: pytest.MonkeyPa
     with pytest.raises(BlockedDomainError, match="SAFARI_MCP_BLOCKED_DOMAINS"):
         await client.snapshot()
     assert calls == ["get_tab_info"]
+
+    # Allowlist mode
+    monkeypatch.delenv(BLOCKED_DOMAINS_ENV)
+    monkeypatch.setenv(ALLOWED_DOMAINS_ENV, "docs.python.org")
+    with pytest.raises(BlockedDomainError, match="SAFARI_MCP_ALLOWED_DOMAINS"):
+        await client.open_tab("https://example.com/")
+
+
+async def test_read_only_mode_blocks_mutations_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(READ_ONLY_ENV, "true")
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if payload["action"] == "list_tabs":
+            return {"running": True, "windows": []}
+        if payload["action"] == "get_window_bounds":
+            return {"window_id": 1, "bounds": {"x": 0, "y": 0, "width": 1200, "height": 800}}
+        if payload["action"] == "get_tab_info":
+            return {"window_id": 1, "tab_index": 1, "title": "T", "url": "https://example.com"}
+        if payload["action"] == "run_js":
+            return {
+                "window_id": 1,
+                "tab_index": 1,
+                "title": "T",
+                "url": "https://example.com",
+                "result": json.dumps({"ok": True, "data": {"capturing": False, "entries": []}}),
+            }
+        raise AssertionError(payload)
+
+    client = SafariClient(runner=runner)
+
+    # Read operations succeed
+    assert (await client.list_tabs())["running"] is True
+    assert (await client.window_bounds(action="get"))["bounds"]["width"] == 1200
+    assert (await client.devtools("console"))["capturing"] is False
+    assert (await client.storage("local", "list"))["window_id"] == 1
+    assert (await client.dialog("history"))["window_id"] == 1
+
+    # Mutations are rejected
+    with pytest.raises(ReadOnlyModeError):
+        await client.open_tab("https://example.com")
+    with pytest.raises(ReadOnlyModeError):
+        await client.close_tab()
+    with pytest.raises(ReadOnlyModeError):
+        await client.close_tabs(domain="example.com")
+    with pytest.raises(ReadOnlyModeError):
+        await client.navigate(url="https://example.com")
+    with pytest.raises(ReadOnlyModeError):
+        await client.click(ref="e1")
+    with pytest.raises(ReadOnlyModeError):
+        await client.fill("hi", ref="e1")
+    with pytest.raises(ReadOnlyModeError):
+        await client.fill_form([{"ref": "e1", "value": "hi"}])
+    with pytest.raises(ReadOnlyModeError):
+        await client.interact("scroll", direction="down")
+    with pytest.raises(ReadOnlyModeError):
+        await client.eval_js("1+1")
+    with pytest.raises(ReadOnlyModeError):
+        await client.devtools("start")
+    with pytest.raises(ReadOnlyModeError):
+        await client.storage("local", "set", key="a", value="b")
+    with pytest.raises(ReadOnlyModeError):
+        await client.dialog("install")
+    with pytest.raises(ReadOnlyModeError):
+        await client.window_bounds(action="set", preset="mobile")
+
+
+async def test_close_tabs_and_window_bounds() -> None:
+    seen: list[dict[str, Any]] = []
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        seen.append(payload)
+        action = payload["action"]
+        if action == "list_tabs":
+            return {
+                "running": True,
+                "windows": [
+                    {
+                        "window_id": 1,
+                        "frontmost": True,
+                        "tabs": [
+                            {
+                                "tab_index": 1,
+                                "active": True,
+                                "title": "Main",
+                                "url": "https://github.com/a",
+                            },
+                            {
+                                "tab_index": 2,
+                                "active": False,
+                                "title": "PR",
+                                "url": "https://github.com/b",
+                            },
+                            {
+                                "tab_index": 3,
+                                "active": False,
+                                "title": "Docs",
+                                "url": "https://docs.python.org/",
+                            },
+                        ],
+                    }
+                ],
+            }
+        if action == "close_tabs":
+            return {"closed_count": len(payload["targets"]), "closed": payload["targets"]}
+        if action == "set_window_bounds":
+            return {
+                "window_id": 1,
+                "bounds": {
+                    "x": 0,
+                    "y": 25,
+                    "width": payload["width"],
+                    "height": payload["height"],
+                },
+            }
+        raise AssertionError(payload)
+
+    client = SafariClient(runner=runner)
+
+    with pytest.raises(SafariError, match="Specify at least one filter"):
+        await client.close_tabs()
+
+    closed = await client.close_tabs(domain="github.com", exclude_active=True)
+    assert closed["closed_count"] == 1
+    assert seen[-1]["targets"] == [{"window_id": 1, "tab_index": 2}]
+
+    resized = await client.window_bounds(action="set", preset="mobile")
+    assert resized["bounds"]["width"] == 390
+    assert resized["bounds"]["height"] == 844
 
 
 async def test_screen_time_blocks_domain_and_path_live(
@@ -248,7 +415,128 @@ async def test_screen_time_blocks_domain_and_path_live(
     assert opened["url"] == "https://forum.example/general"
 
 
-async def test_eval_js_falls_back_from_expression_to_statements() -> None:
+async def test_snapshot_markdown_and_get_element_table() -> None:
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if payload["action"] == "get_tab_info":
+            return {"window_id": 2, "tab_index": 1, "title": "Doc", "url": "https://example.com"}
+        if payload["action"] == "run_js":
+            code = payload["code"]
+            if 'dispatch("snapshot"' in code:
+                data = {
+                    "title": "Article",
+                    "url": "https://example.com/post",
+                    "readyState": "complete",
+                    "scroll": {
+                        "x": 0,
+                        "y": 0,
+                        "height": 900,
+                        "viewportWidth": 1200,
+                        "viewportHeight": 800,
+                    },
+                    "totalElements": 0,
+                    "truncatedElements": False,
+                    "elements": [],
+                    "text": "",
+                    "textTruncated": False,
+                    "html": (
+                        "<nav>Skip me</nav><article><h1>Title</h1>"
+                        "<p>Long enough article body text for reader mode selection in test.</p>"
+                        "<p>More useful content with <a href='https://a.test'>link</a>.</p>"
+                        "</article>"
+                    ),
+                    "crossOriginIframes": [],
+                }
+            elif 'dispatch("get_element"' in code:
+                data = {
+                    "tag": "table",
+                    "kind": "table",
+                    "label": "",
+                    "visible": True,
+                    "inViewport": True,
+                    "enabled": True,
+                    "rect": {"x": 0, "y": 0, "width": 300, "height": 100},
+                    "value": None,
+                    "text": "K V",
+                    "textTruncated": False,
+                    "attributes": {"id": "stats"},
+                    "outerHTML": (
+                        "<table id='stats'><tr><th>K</th><th>V</th></tr>"
+                        "<tr><td>CPU</td><td>99%</td></tr></table>"
+                    ),
+                }
+            else:
+                raise AssertionError(code)
+            return {
+                "window_id": 2,
+                "tab_index": 1,
+                "title": "Doc",
+                "url": "https://example.com",
+                "result": json.dumps({"ok": True, "data": data}),
+            }
+        raise AssertionError(payload)
+
+    client = SafariClient(runner=runner)
+    md_snap = await client.snapshot(content_format="markdown", reader_mode=True)
+    assert "## Page Markdown" in md_snap
+    assert "# Title" in md_snap
+    assert "[link](https://a.test)" in md_snap
+    assert "Skip me" not in md_snap
+
+    el = await client.get_element(selector="#stats", extract_table_data=True, table_format="json")
+    assert "outerHTML" not in el
+    assert el["table"]["rows"] == [{"K": "CPU", "V": "99%"}]
+
+
+async def test_upload_file_reads_encodes_and_enforces_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sample = tmp_path / "hello.txt"
+    sample.write_text("hello safari", encoding="utf-8")
+    captured_code: list[str] = []
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if payload["action"] == "get_tab_info":
+            return {"window_id": 1, "tab_index": 1, "title": "Up", "url": "https://example.com"}
+        if payload["action"] == "run_js":
+            captured_code.append(payload["code"])
+            return {
+                "window_id": 1,
+                "tab_index": 1,
+                "title": "Up",
+                "url": "https://example.com",
+                "result": json.dumps(
+                    {
+                        "ok": True,
+                        "data": {
+                            "uploaded": True,
+                            "mode": "input",
+                            "fileCount": 1,
+                            "files": ["hello.txt"],
+                        },
+                    }
+                ),
+            }
+        raise AssertionError(payload)
+
+    client = SafariClient(runner=runner)
+    res = await client.upload_file(str(sample), selector="input[type=file]")
+    assert res["uploaded"] is True
+    assert res["total_bytes"] == len(b"hello safari")
+    assert base64.b64encode(b"hello safari").decode("ascii") in captured_code[0]
+
+    with pytest.raises(SafariError, match="not found"):
+        await client.upload_file(str(tmp_path / "missing.txt"), selector="input[type=file]")
+
+    # Enforce MAX_UPLOAD_MB
+    monkeypatch.setenv(MAX_UPLOAD_MB_ENV, "1")
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"x" * (1024 * 1024 + 10))
+    with pytest.raises(SafariError, match="exceeds limit"):
+        await client.upload_file(str(big), selector="input[type=file]")
+
+
+async def test_eval_js_sync_and_async_promise() -> None:
     attempts: list[str] = []
 
     async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -257,7 +545,35 @@ async def test_eval_js_falls_back_from_expression_to_statements() -> None:
         if payload["action"] == "run_js":
             code = payload["code"]
             attempts.append(code)
-            # Simulate Safari returning None on expression SyntaxError, succeeding on block mode.
+            if "__safariMcpJobs" in code and "started: true" in code:
+                return {
+                    "window_id": 7,
+                    "tab_index": 2,
+                    "title": "Test",
+                    "url": "https://example.com",
+                    "result": json.dumps({"ok": True, "started": True, "jobId": "x"}),
+                }
+            if "__safariMcpJobs" in code and "pending: true" in code:
+                # Poll #1 pending, poll #2 resolved
+                poll_idx = sum(1 for a in attempts if "pending: true" in a)
+                if poll_idx == 1:
+                    return {
+                        "window_id": 7,
+                        "tab_index": 2,
+                        "title": "Test",
+                        "url": "https://example.com",
+                        "result": json.dumps({"ok": True, "pending": True}),
+                    }
+                return {
+                    "window_id": 7,
+                    "tab_index": 2,
+                    "title": "Test",
+                    "url": "https://example.com",
+                    "result": json.dumps(
+                        {"ok": True, "pending": False, "isUndefined": False, "data": {"user": "ok"}}
+                    ),
+                }
+            # Sync expression fallback test
             if len(attempts) == 1:
                 return {
                     "window_id": 7,
@@ -279,7 +595,9 @@ async def test_eval_js_falls_back_from_expression_to_statements() -> None:
     res = await client.eval_js("const x = 40; return x + 2;")
     assert len(attempts) == 2
     assert res["result"] == 42
-    assert res["is_undefined"] is False
+
+    async_res = await client.eval_js("await fetch('/me')", await_promise=True, timeout_seconds=3.0)
+    assert async_res["result"] == {"user": "ok"}
 
 
 async def test_eval_js_disabled_by_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -287,38 +605,212 @@ async def test_eval_js_disabled_by_env(monkeypatch: pytest.MonkeyPatch) -> None:
     client = SafariClient(runner=lambda *_: pytest.fail("Should not call bridge"))  # type: ignore[arg-type]
     with pytest.raises(SafariError, match="SAFARI_MCP_ALLOW_EVAL_JS=false"):
         await client.eval_js("document.title")
+    with pytest.raises(SafariError, match="SAFARI_MCP_ALLOW_EVAL_JS=false"):
+        await client.wait(js_condition="window.ready === true")
 
 
-async def test_wait_polls_until_ready() -> None:
+async def test_wait_polls_with_url_changed_and_js_condition() -> None:
     polls = 0
 
     async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         nonlocal polls
         if payload["action"] == "get_tab_info":
-            return {"window_id": 5, "tab_index": 1, "title": "App", "url": "https://example.com"}
+            return {"window_id": 5, "tab_index": 1, "title": "App", "url": "https://example.com/a"}
         if payload["action"] == "run_js":
-            polls += 1
-            ready = polls >= 2
+            code = payload["code"]
+            if 'dispatch("wait_check"' in code:
+                polls += 1
+                ready = polls >= 2
+                return {
+                    "window_id": 5,
+                    "tab_index": 1,
+                    "title": "App",
+                    "url": "https://example.com/b" if ready else "https://example.com/a",
+                    "result": json.dumps(
+                        {
+                            "ok": True,
+                            "data": {
+                                "ready": ready,
+                                "readyState": "complete",
+                                "url": "https://example.com/b"
+                                if ready
+                                else "https://example.com/a",
+                                "title": "App",
+                            },
+                        }
+                    ),
+                }
+            # js_condition check
             return {
                 "window_id": 5,
                 "tab_index": 1,
                 "title": "App",
-                "url": "https://example.com",
-                "result": json.dumps(
-                    {
-                        "ok": True,
-                        "data": {
-                            "ready": ready,
-                            "readyState": "complete" if ready else "loading",
-                            "url": "https://example.com",
-                            "title": "App",
-                        },
-                    }
-                ),
+                "url": "https://example.com/b",
+                "result": json.dumps({"ok": True, "isUndefined": False, "data": True}),
             }
         raise AssertionError(payload)
 
     client = SafariClient(runner=runner)
-    res = await client.wait(text="Done", timeout_seconds=3.0, poll_interval_seconds=0.1)
+    res = await client.wait(
+        url_changed=True,
+        js_condition="window.__done === true",
+        timeout_seconds=3.0,
+        poll_interval_seconds=0.1,
+    )
     assert res["ready"] is True
+    assert res["url"] == "https://example.com/b"
     assert polls == 2
+
+
+async def test_screenshot_full_page_annotate_and_tab_restore() -> None:
+    events: list[str] = []
+    scroll_y = 0
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        nonlocal scroll_y
+        action = payload["action"]
+        if action == "get_tab_info":
+            return {"window_id": 9, "tab_index": 3, "title": "Long", "url": "https://example.com"}
+        if action == "switch_tab_silent":
+            events.append(f"switch:{payload['tab_index']}")
+            return {
+                "window_id": 9,
+                "previous_tab_index": 1,
+                "tab_index": payload["tab_index"],
+                "title": "Long",
+                "url": "https://example.com",
+            }
+        if action == "get_window_bounds":
+            return {"window_id": 9, "bounds": {"x": 0, "y": 0, "width": 500, "height": 500}}
+        if action == "run_js":
+            code = payload["code"]
+            if 'dispatch("annotate_show"' in code:
+                events.append("annotate_show")
+                data: dict[str, Any] = {"annotated": 4}
+            elif 'dispatch("annotate_clear"' in code:
+                events.append("annotate_clear")
+                data = {"cleared": True}
+            elif 'dispatch("viewport_metrics"' in code:
+                data = {
+                    "innerWidth": 500,
+                    "innerHeight": 400,
+                    "scrollX": 0,
+                    "scrollY": 50,
+                    "scrollHeight": 1000,
+                    "elementRect": None,
+                }
+            elif 'dispatch("scroll_to"' in code:
+                # Parse target y from dispatch call
+                args_str = code.split('dispatch("scroll_to", ', 1)[1].rsplit(");", 1)[0]
+                target_y = json.loads(args_str)["y"]
+                scroll_y = min(max(0, target_y), 600)  # max scroll = 1000 - 400 = 600
+                events.append(f"scroll_to:{scroll_y}")
+                data = {"x": 0, "y": scroll_y, "scrollHeight": 1000, "innerHeight": 400}
+            else:
+                raise AssertionError(code)
+            return {
+                "window_id": 9,
+                "tab_index": 3,
+                "title": "Long",
+                "url": "https://example.com",
+                "result": json.dumps({"ok": True, "data": data}),
+            }
+        raise AssertionError(payload)
+
+    async def capture(win_id: int) -> bytes:
+        assert win_id == 9
+        return _png_bytes(500, 500, (100, 150, 200, 255))
+
+    client = SafariClient(runner=runner, capture_runner=capture)
+    img_bytes, fmt, _ = await client.screenshot(
+        window_id=9,
+        tab_index=3,
+        target="full_page",
+        annotate=True,
+        image_format="png",
+    )
+    assert fmt == "png"
+    with PILImage.open(io.BytesIO(img_bytes)) as img:
+        # 3 viewport slices: y=0 (400px), y=400 (400px), y=600 (delta 200px) -> 1000px total
+        assert img.size == (500, 1000)
+
+    assert events[0] == "switch:3"
+    assert "annotate_show" in events
+    assert "annotate_clear" in events
+    assert events[-1] == "switch:1"  # restored original tab
+    assert "scroll_to:50" in events  # restored original scroll position
+
+
+async def test_download_authenticated_url_and_page_markdown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(BLOCKED_DOMAINS_ENV, "blocked.example")
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if payload["action"] == "get_tab_info":
+            return {"window_id": 1, "tab_index": 1, "title": "Docs", "url": "https://docs.example"}
+        if payload["action"] == "run_js":
+            code = payload["code"]
+            if 'dispatch("snapshot"' in code:
+                return {
+                    "window_id": 1,
+                    "tab_index": 1,
+                    "title": "Docs",
+                    "url": "https://docs.example",
+                    "result": json.dumps(
+                        {
+                            "ok": True,
+                            "data": {"html": "<main><h1>Hello</h1><p>Saved content.</p></main>"},
+                        }
+                    ),
+                }
+            if "started: true" in code:
+                return {
+                    "window_id": 1,
+                    "tab_index": 1,
+                    "title": "Docs",
+                    "url": "https://docs.example",
+                    "result": json.dumps({"ok": True, "started": True, "jobId": "d1"}),
+                }
+            if "pending: true" in code:
+                return {
+                    "window_id": 1,
+                    "tab_index": 1,
+                    "title": "Docs",
+                    "url": "https://docs.example",
+                    "result": json.dumps(
+                        {
+                            "ok": True,
+                            "pending": False,
+                            "isUndefined": False,
+                            "data": {
+                                "status": 200,
+                                "url": "https://docs.example/report.csv",
+                                "contentType": "text/csv",
+                                "byteLength": 7,
+                                "base64": base64.b64encode(b"a,b\n1,2").decode("ascii"),
+                            },
+                        }
+                    ),
+                }
+        raise AssertionError(payload)
+
+    client = SafariClient(runner=runner)
+
+    # Blocked target URL is rejected before fetching
+    with pytest.raises(BlockedDomainError):
+        await client.download(str(tmp_path / "nope.bin"), url="https://blocked.example/file.bin")
+
+    # Authenticated URL download
+    csv_dest = tmp_path / "sub" / "report.csv"
+    dl = await client.download(str(csv_dest), url="https://docs.example/report.csv")
+    assert dl["saved"] is True
+    assert dl["bytes"] == 7
+    assert csv_dest.read_bytes() == b"a,b\n1,2"
+
+    # Page markdown export
+    md_dest = tmp_path / "page.md"
+    exp = await client.download(str(md_dest), source="page_markdown", reader_mode=True)
+    assert exp["saved"] is True
+    assert "# Hello" in md_dest.read_text(encoding="utf-8")

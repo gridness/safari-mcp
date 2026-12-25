@@ -10,21 +10,48 @@
 from __future__ import annotations
 
 import asyncio
-import io
+import base64
+import contextlib
 import json
+import mimetypes
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from importlib import resources
 from pathlib import Path
 from typing import Any, Literal
 
-from PIL import Image as PILImage
-
-from safari_mcp.policy import is_eval_js_allowed, match_block_rule
+from safari_mcp.content import (
+    crop_window_image,
+    extract_table,
+    html_to_markdown,
+    resize_image,
+    stitch_vertical_images,
+)
+from safari_mcp.policy import (
+    BlockRule,
+    check_url_restriction,
+    get_max_download_bytes,
+    get_max_upload_bytes,
+    is_eval_js_allowed,
+    is_read_only,
+    normalize_domain,
+    should_redact_blocked_tabs,
+)
 
 BridgeRunner = Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]
+CaptureRunner = Callable[[int], Awaitable[bytes]]
+
+WINDOW_PRESETS: dict[str, tuple[int, int]] = {
+    "mobile": (390, 844),
+    "tablet": (768, 1024),
+    "desktop": (1440, 900),
+}
+
+# Re-exported for backwards compatibility with existing imports/tests.
+_resize_image = resize_image
 
 
 class SafariError(RuntimeError):
@@ -33,6 +60,10 @@ class SafariError(RuntimeError):
 
 class BlockedDomainError(SafariError):
     """Raised when access to a URL is blocked by policy or macOS Screen Time."""
+
+
+class ReadOnlyModeError(SafariError):
+    """Raised when a mutating action is attempted while SAFARI_MCP_READ_ONLY is enabled."""
 
 
 def _load_asset_text(filename: str) -> str:
@@ -79,7 +110,7 @@ def normalize_navigation_url(raw_url: str) -> str:
 
 
 def wrap_eval_js(code: str, *, as_expression: bool) -> str:
-    """Wrap arbitrary JS in a CSP-safe IIFE returning a JSON envelope."""
+    """Wrap arbitrary synchronous JS in a CSP-safe IIFE returning a JSON envelope."""
     body = f"return (\n{code}\n);" if as_expression else code
     return (
         "(() => {\n"
@@ -103,18 +134,134 @@ def wrap_eval_js(code: str, *, as_expression: bool) -> str:
     )
 
 
-def format_snapshot(snap: dict[str, Any], window_id: int, tab_index: int) -> str:
-    """Format a DOM snapshot into compact, LLM-friendly text."""
+def wrap_eval_js_async(code: str, job_id: str, *, as_expression: bool) -> str:
+    """Wrap async JS (supports top-level await / Promise) storing settled state on window."""
+    body = f"return (\n{code}\n);" if as_expression else code
+    id_json = json.dumps(job_id)
+    return (
+        "(() => {\n"
+        "  const __jobs = (\n"
+        "    window.__safariMcpJobs = window.__safariMcpJobs || Object.create(null)\n"
+        "  );\n"
+        f"  const __id = {id_json};\n"
+        "  __jobs[__id] = { status: 'pending' };\n"
+        "  (async () => {\n"
+        f"{body}\n"
+        "  })().then(\n"
+        "    (__v) => {\n"
+        "      if (__v === undefined) {\n"
+        "        __jobs[__id] = { status: 'resolved', isUndefined: true, data: null };\n"
+        "        return;\n"
+        "      }\n"
+        "      try {\n"
+        "        JSON.stringify(__v);\n"
+        "        __jobs[__id] = { status: 'resolved', isUndefined: false, data: __v };\n"
+        "      } catch (_) {\n"
+        "        __jobs[__id] = { status: 'resolved', isUndefined: false, data: String(__v) };\n"
+        "      }\n"
+        "    },\n"
+        "    (__err) => {\n"
+        "      __jobs[__id] = {\n"
+        "        status: 'rejected',\n"
+        "        error: __err && __err.message ? String(__err.message) : String(__err),\n"
+        "      };\n"
+        "    }\n"
+        "  );\n"
+        "  return JSON.stringify({ ok: true, started: true, jobId: __id });\n"
+        "})()"
+    )
+
+
+def wrap_poll_async_job(job_id: str) -> str:
+    """Build JS snippet that reads (and cleans up once settled) a pending async job."""
+    id_json = json.dumps(job_id)
+    return (
+        "(() => {\n"
+        "  const __jobs = window.__safariMcpJobs;\n"
+        f"  const __id = {id_json};\n"
+        "  if (!__jobs || !Object.prototype.hasOwnProperty.call(__jobs, __id)) {\n"
+        "    return JSON.stringify({\n"
+        "      ok: false,\n"
+        "      missing: true,\n"
+        "      error: 'Async job lost (page may have navigated).',\n"
+        "    });\n"
+        "  }\n"
+        "  const __entry = __jobs[__id];\n"
+        "  if (__entry.status === 'pending') {\n"
+        "    return JSON.stringify({ ok: true, pending: true });\n"
+        "  }\n"
+        "  delete __jobs[__id];\n"
+        "  if (__entry.status === 'rejected') {\n"
+        "    return JSON.stringify({ ok: false, error: __entry.error || 'Promise rejected.' });\n"
+        "  }\n"
+        "  return JSON.stringify({\n"
+        "    ok: true,\n"
+        "    pending: false,\n"
+        "    isUndefined: Boolean(__entry.isUndefined),\n"
+        "    data: __entry.data,\n"
+        "  });\n"
+        "})()"
+    )
+
+
+def wrap_fetch_download_job(url: str, job_id: str, max_bytes: int) -> str:
+    """Build async job JS that fetches an authenticated URL inside the tab and returns base64."""
+    url_json = json.dumps(url)
+    code = (
+        f"const __resp = await fetch({url_json}, {{ credentials: 'include' }});\n"
+        "if (!__resp.ok) {\n"
+        "  throw new Error(`HTTP ${__resp.status} ${__resp.statusText || ''}`.trim());\n"
+        "}\n"
+        "const __buf = await __resp.arrayBuffer();\n"
+        f"if (__buf.byteLength > {max_bytes}) {{\n"
+        f"  throw new Error(`Download size (${{__buf.byteLength}} B) > limit ({max_bytes} B).`);\n"
+        "}\n"
+        "const __bytes = new Uint8Array(__buf);\n"
+        "const __chunk = 0x8000;\n"
+        "let __bin = '';\n"
+        "for (let __i = 0; __i < __bytes.length; __i += __chunk) {\n"
+        "  __bin += String.fromCharCode.apply(null, __bytes.subarray(__i, __i + __chunk));\n"
+        "}\n"
+        "const __ct = (__resp.headers && __resp.headers.get('content-type')) || '';\n"
+        "const __cd = (__resp.headers && __resp.headers.get('content-disposition')) || '';\n"
+        "return {\n"
+        "  status: __resp.status,\n"
+        "  url: __resp.url || location.href,\n"
+        "  contentType: __ct || 'application/octet-stream',\n"
+        "  contentDisposition: __cd,\n"
+        "  byteLength: __buf.byteLength,\n"
+        "  base64: btoa(__bin),\n"
+        "};"
+    )
+    return wrap_eval_js_async(code, job_id, as_expression=False)
+
+
+def format_snapshot(
+    snap: dict[str, Any],
+    window_id: int,
+    tab_index: int,
+    *,
+    content_format: Literal["text", "markdown"] = "text",
+) -> str:
+    """Format a DOM snapshot into compact, LLM-friendly text or Markdown."""
     scroll = snap.get("scroll") or {}
+    meta_parts = [
+        f"window_id={window_id} tab_index={tab_index}",
+        f"ready={snap.get('readyState') or 'unknown'}",
+        f"scroll={scroll.get('y', 0)}/{scroll.get('height', 0)}px "
+        f"(viewport {scroll.get('viewportWidth', 0)}x{scroll.get('viewportHeight', 0)})",
+    ]
+    if snap.get("scope"):
+        meta_parts.append(f"scope={snap['scope']}")
+    if snap.get("viewportOnly"):
+        meta_parts.append("viewport_only=true")
+    if snap.get("query"):
+        meta_parts.append(f"query={json.dumps(snap['query'], ensure_ascii=False)}")
+
     lines: list[str] = [
         f"Page: {snap.get('title') or '(untitled)'}",
         f"URL: {snap.get('url') or '(empty)'}",
-        (
-            f"Tab: window_id={window_id} tab_index={tab_index} "
-            f"| ready={snap.get('readyState') or 'unknown'} "
-            f"| scroll={scroll.get('y', 0)}/{scroll.get('height', 0)}px "
-            f"(viewport {scroll.get('viewportWidth', 0)}x{scroll.get('viewportHeight', 0)})"
-        ),
+        f"Tab: {' | '.join(meta_parts)}",
     ]
 
     iframes = snap.get("crossOriginIframes") or []
@@ -167,8 +314,9 @@ def format_snapshot(snap: dict[str, Any], window_id: int, tab_index: int) -> str
 
     text = snap.get("text") or ""
     if text:
+        section = "Page Markdown" if content_format == "markdown" else "Page Text"
         suffix = " (truncated)" if snap.get("textTruncated") else ""
-        lines.append(f"\n## Page Text{suffix}")
+        lines.append(f"\n## {section}{suffix}")
         lines.append(text)
 
     return "\n".join(lines)
@@ -177,8 +325,13 @@ def format_snapshot(snap: dict[str, Any], window_id: int, tab_index: int) -> str
 class SafariClient:
     """High-level async controller for live macOS Safari."""
 
-    def __init__(self, runner: BridgeRunner | None = None) -> None:
+    def __init__(
+        self,
+        runner: BridgeRunner | None = None,
+        capture_runner: CaptureRunner | None = None,
+    ) -> None:
         self._runner = runner or self._default_run_bridge
+        self._capture_runner = capture_runner or self._default_capture_window
         self._dom_js = _load_asset_text("dom.js")
 
     async def _default_run_bridge(
@@ -234,16 +387,61 @@ class SafariClient:
             )
         return response["data"]
 
-    def _assert_url_allowed(self, url: str) -> None:
-        rule = match_block_rule(url)
-        if rule:
-            if rule.source == "screen_time":
-                raise BlockedDomainError(
-                    f"Access blocked by macOS Screen Time rule '{rule.display}' for URL: {url}"
-                )
-            raise BlockedDomainError(
-                f"Access blocked by SAFARI_MCP_BLOCKED_DOMAINS rule '{rule.display}' for URL: {url}"
+    async def _default_capture_window(self, window_id: int) -> bytes:
+        if sys.platform != "darwin":
+            raise SafariError("safari-mcp screenshots require macOS.")
+
+        with tempfile.TemporaryDirectory(prefix="safari-mcp-") as tmpdir:
+            png_path = Path(tmpdir) / "capture.png"
+            proc = await asyncio.create_subprocess_exec(
+                "screencapture",
+                "-x",
+                "-o",
+                "-l",
+                str(window_id),
+                str(png_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
+            try:
+                _, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            except TimeoutError as exc:
+                proc.kill()
+                await proc.wait()
+                raise SafariError("screencapture timed out after 15s.") from exc
+
+            if proc.returncode != 0 or not png_path.exists() or png_path.stat().st_size == 0:
+                err_msg = stderr.decode("utf-8", errors="replace").strip()
+                raise SafariError(
+                    "Failed to capture Safari window screenshot. Ensure Safari window is visible "
+                    "and grant Screen Recording permission in System Settings → Privacy & Security "
+                    f"→ Screen & System Audio Recording. ({err_msg or 'empty capture'})"
+                )
+
+            return png_path.read_bytes()
+
+    def _assert_writable(self, action_name: str) -> None:
+        if is_read_only():
+            raise ReadOnlyModeError(
+                f"Action '{action_name}' is disabled because SAFARI_MCP_READ_ONLY is enabled."
+            )
+
+    def _assert_url_allowed(self, url: str) -> None:
+        restriction = check_url_restriction(url)
+        if restriction is None:
+            return
+        source, detail = restriction
+        if source == "screen_time":
+            raise BlockedDomainError(
+                f"Access blocked by macOS Screen Time rule '{detail}' for URL: {url}"
+            )
+        if source == "allowlist":
+            raise BlockedDomainError(
+                f"Access blocked: URL is not in SAFARI_MCP_ALLOWED_DOMAINS ({detail}): {url}"
+            )
+        raise BlockedDomainError(
+            f"Access blocked by SAFARI_MCP_BLOCKED_DOMAINS rule '{detail}' for URL: {url}"
+        )
 
     async def _assert_tab_allowed(
         self,
@@ -257,13 +455,50 @@ class SafariClient:
         self._assert_url_allowed(info.get("url", ""))
         return info
 
-    async def list_tabs(self) -> dict[str, Any]:
+    async def list_tabs(
+        self,
+        *,
+        query: str | None = None,
+        domain: str | None = None,
+    ) -> dict[str, Any]:
         data = await self._runner({"action": "list_tabs"}, 15.0)
+        redact = should_redact_blocked_tabs()
+        q_lower = query.strip().lower() if query else ""
+        domain_rule = (
+            BlockRule(host=normalize_domain(domain))
+            if domain and normalize_domain(domain)
+            else None
+        )
+        filtering = bool(q_lower or domain_rule)
+
+        filtered_windows: list[dict[str, Any]] = []
         for win in data.get("windows", []):
+            kept_tabs: list[dict[str, Any]] = []
             for tab in win.get("tabs", []):
-                rule = match_block_rule(tab.get("url", ""))
-                tab["blocked"] = rule is not None
-        return data
+                raw_url = str(tab.get("url", ""))
+                raw_title = str(tab.get("title", ""))
+                blocked = check_url_restriction(raw_url) is not None
+                tab_out = {**tab, "blocked": blocked}
+
+                if blocked and redact:
+                    tab_out["title"] = "[Blocked]"
+                    tab_out["url"] = ""
+                    if filtering:
+                        continue
+                else:
+                    if domain_rule is not None and not domain_rule.matches(raw_url):
+                        continue
+                    if q_lower and (
+                        q_lower not in raw_title.lower() and q_lower not in raw_url.lower()
+                    ):
+                        continue
+
+                kept_tabs.append(tab_out)
+
+            if not filtering or kept_tabs:
+                filtered_windows.append({**win, "tabs": kept_tabs})
+
+        return {"running": data.get("running", False), "windows": filtered_windows}
 
     async def open_tab(
         self,
@@ -273,6 +508,7 @@ class SafariClient:
         activate: bool = True,
         new_window: bool = False,
     ) -> dict[str, Any]:
+        self._assert_writable("open_tab")
         normalized = normalize_navigation_url(url)
         self._assert_url_allowed(normalized)
         return await self._runner(
@@ -293,6 +529,7 @@ class SafariClient:
         tab_index: int | None = None,
         bring_to_front: bool = True,
     ) -> dict[str, Any]:
+        self._assert_writable("focus_tab")
         return await self._runner(
             {
                 "action": "focus_tab",
@@ -309,11 +546,112 @@ class SafariClient:
         window_id: int | None = None,
         tab_index: int | None = None,
     ) -> dict[str, Any]:
+        self._assert_writable("close_tab")
         return await self._runner(
             {
                 "action": "close_tab",
                 "window_id": window_id,
                 "tab_index": tab_index,
+            },
+            15.0,
+        )
+
+    async def close_tabs(
+        self,
+        *,
+        query: str | None = None,
+        domain: str | None = None,
+        window_id: int | None = None,
+        exclude_active: bool = False,
+    ) -> dict[str, Any]:
+        self._assert_writable("close_tabs")
+        if not any((query, domain, window_id is not None)):
+            raise SafariError(
+                "Specify at least one filter for close_tabs: query, domain, or window_id."
+            )
+
+        data = await self._runner({"action": "list_tabs"}, 15.0)
+        redact = should_redact_blocked_tabs()
+        q_lower = query.strip().lower() if query else ""
+        domain_rule = (
+            BlockRule(host=normalize_domain(domain))
+            if domain and normalize_domain(domain)
+            else None
+        )
+
+        targets: list[dict[str, int]] = []
+        for win in data.get("windows", []):
+            wid = win["window_id"]
+            if window_id is not None and wid != window_id:
+                continue
+            for tab in win.get("tabs", []):
+                if exclude_active and tab.get("active"):
+                    continue
+                raw_url = str(tab.get("url", ""))
+                raw_title = str(tab.get("title", ""))
+                blocked = check_url_restriction(raw_url) is not None
+                if blocked and redact and (q_lower or domain_rule is not None):
+                    continue
+                if domain_rule is not None and not domain_rule.matches(raw_url):
+                    continue
+                if q_lower and (
+                    q_lower not in raw_title.lower() and q_lower not in raw_url.lower()
+                ):
+                    continue
+                targets.append({"window_id": wid, "tab_index": tab["tab_index"]})
+
+        if not targets:
+            return {"closed_count": 0, "closed": []}
+
+        res = await self._runner({"action": "close_tabs", "targets": targets}, 20.0)
+        if redact:
+            for item in res.get("closed", []):
+                if check_url_restriction(str(item.get("url", ""))) is not None:
+                    item["title"] = "[Blocked]"
+                    item["url"] = ""
+        return res
+
+    async def window_bounds(
+        self,
+        *,
+        action: Literal["get", "set"] = "get",
+        window_id: int | None = None,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        preset: Literal["mobile", "tablet", "desktop"] | None = None,
+    ) -> dict[str, Any]:
+        if action == "get":
+            return await self._runner({"action": "get_window_bounds", "window_id": window_id}, 15.0)
+        if action != "set":
+            raise SafariError(f"Unsupported window action: {action}")
+
+        self._assert_writable("window")
+        target_w = width
+        target_h = height
+        if preset is not None:
+            preset_dims = WINDOW_PRESETS.get(preset)
+            if preset_dims is None:
+                raise SafariError(f"Unknown window preset: {preset}")
+            if target_w is None:
+                target_w = preset_dims[0]
+            if target_h is None:
+                target_h = preset_dims[1]
+
+        if all(v is None for v in (x, y, target_w, target_h)):
+            raise SafariError(
+                "Specify preset or at least one of x, y, width, height when action='set'."
+            )
+
+        return await self._runner(
+            {
+                "action": "set_window_bounds",
+                "window_id": window_id,
+                "x": x,
+                "y": y,
+                "width": target_w,
+                "height": target_h,
             },
             15.0,
         )
@@ -367,6 +705,7 @@ class SafariClient:
         wait_until_loaded: bool = True,
         timeout_seconds: float = 15.0,
     ) -> dict[str, Any]:
+        self._assert_writable("navigate")
         if bool(url) == bool(action):
             raise SafariError(
                 "Provide exactly one of 'url' or 'action' ('back'|'forward'|'reload')."
@@ -423,18 +762,41 @@ class SafariClient:
         interactive_only: bool = False,
         max_elements: int = 200,
         max_text_chars: int = 8000,
+        selector: str | None = None,
+        viewport_only: bool = False,
+        query: str | None = None,
+        content_format: Literal["text", "markdown"] = "text",
+        reader_mode: bool = False,
     ) -> str:
+        use_markdown = content_format == "markdown" or reader_mode
         data, meta = await self.run_dom(
             "snapshot",
             {
                 "interactiveOnly": interactive_only,
                 "maxElements": max_elements,
                 "maxTextChars": max_text_chars,
+                "selector": selector,
+                "viewportOnly": viewport_only,
+                "query": query,
+                "includeHtml": use_markdown and not interactive_only,
             },
             window_id=window_id,
             tab_index=tab_index,
         )
-        return format_snapshot(data, meta["window_id"], meta["tab_index"])
+        if use_markdown and not interactive_only:
+            md_text, md_truncated = html_to_markdown(
+                str(data.get("html") or ""),
+                reader_mode=reader_mode,
+                max_chars=max_text_chars,
+            )
+            data["text"] = md_text
+            data["textTruncated"] = md_truncated
+        return format_snapshot(
+            data,
+            meta["window_id"],
+            meta["tab_index"],
+            content_format="markdown" if use_markdown else "text",
+        )
 
     async def click(
         self,
@@ -442,12 +804,21 @@ class SafariClient:
         ref: str | None = None,
         selector: str | None = None,
         double_click: bool = False,
+        button: Literal["left", "right", "middle"] = "left",
+        modifiers: list[str] | None = None,
         window_id: int | None = None,
         tab_index: int | None = None,
     ) -> dict[str, Any]:
+        self._assert_writable("click")
         data, meta = await self.run_dom(
             "click",
-            {"ref": ref, "selector": selector, "doubleClick": double_click},
+            {
+                "ref": ref,
+                "selector": selector,
+                "doubleClick": double_click,
+                "button": button,
+                "modifiers": modifiers or [],
+            },
             window_id=window_id,
             tab_index=tab_index,
         )
@@ -463,9 +834,11 @@ class SafariClient:
         selector: str | None = None,
         clear: bool = True,
         submit: bool = False,
+        mode: Literal["fill", "type"] = "fill",
         window_id: int | None = None,
         tab_index: int | None = None,
     ) -> dict[str, Any]:
+        self._assert_writable("fill")
         data, meta = await self.run_dom(
             "fill",
             {
@@ -474,6 +847,35 @@ class SafariClient:
                 "value": value,
                 "clear": clear,
                 "submit": submit,
+                "mode": mode,
+            },
+            window_id=window_id,
+            tab_index=tab_index,
+        )
+        data["window_id"] = meta["window_id"]
+        data["tab_index"] = meta["tab_index"]
+        return data
+
+    async def fill_form(
+        self,
+        fields: list[dict[str, Any]],
+        *,
+        submit_ref: str | None = None,
+        submit_selector: str | None = None,
+        stop_on_error: bool = True,
+        window_id: int | None = None,
+        tab_index: int | None = None,
+    ) -> dict[str, Any]:
+        self._assert_writable("fill_form")
+        if not fields:
+            raise SafariError("Parameter 'fields' must contain at least one field.")
+        data, meta = await self.run_dom(
+            "fill_form",
+            {
+                "fields": fields,
+                "submitRef": submit_ref,
+                "submitSelector": submit_selector,
+                "stopOnError": stop_on_error,
             },
             window_id=window_id,
             tab_index=tab_index,
@@ -484,22 +886,34 @@ class SafariClient:
 
     async def interact(
         self,
-        action: Literal["select", "press_key", "hover", "scroll", "check", "uncheck"],
+        action: Literal["select", "press_key", "hover", "scroll", "check", "uncheck", "drag"],
         *,
         ref: str | None = None,
         selector: str | None = None,
         value: str | None = None,
+        values: list[str] | None = None,
         key: str | None = None,
         modifiers: list[str] | None = None,
         direction: Literal["up", "down", "left", "right", "top", "bottom"] | None = None,
         amount: int | None = None,
+        target_ref: str | None = None,
+        target_selector: str | None = None,
+        delta_x: int | None = None,
+        delta_y: int | None = None,
         window_id: int | None = None,
         tab_index: int | None = None,
     ) -> dict[str, Any]:
+        self._assert_writable(f"interact:{action}")
         if action == "select":
-            if value is None:
-                raise SafariError("Parameter 'value' is required when action='select'.")
-            dom_cmd, dom_args = "select", {"ref": ref, "selector": selector, "value": value}
+            if value is None and values is None:
+                raise SafariError("Parameter 'value' or 'values' is required when action='select'.")
+            dom_cmd = "select"
+            dom_args: dict[str, Any] = {
+                "ref": ref,
+                "selector": selector,
+                "value": value,
+                "values": values,
+            }
         elif action == "press_key":
             if not key:
                 raise SafariError("Parameter 'key' is required when action='press_key'.")
@@ -523,6 +937,20 @@ class SafariClient:
         elif action in ("check", "uncheck"):
             dom_cmd = "check"
             dom_args = {"ref": ref, "selector": selector, "checked": action == "check"}
+        elif action == "drag":
+            if not any((target_ref, target_selector, delta_x is not None, delta_y is not None)):
+                raise SafariError(
+                    "Provide target_ref/target_selector or delta_x/delta_y when action='drag'."
+                )
+            dom_cmd = "drag"
+            dom_args = {
+                "ref": ref,
+                "selector": selector,
+                "targetRef": target_ref,
+                "targetSelector": target_selector,
+                "deltaX": delta_x,
+                "deltaY": delta_y,
+            }
         else:
             raise SafariError(f"Unsupported interact action: {action}")
 
@@ -536,12 +964,192 @@ class SafariClient:
         data["tab_index"] = meta["tab_index"]
         return data
 
+    async def get_element(
+        self,
+        *,
+        ref: str | None = None,
+        selector: str | None = None,
+        include_html: bool = False,
+        extract_table_data: bool = False,
+        table_format: Literal["json", "csv"] = "json",
+        max_chars: int = 20000,
+        window_id: int | None = None,
+        tab_index: int | None = None,
+    ) -> dict[str, Any]:
+        data, meta = await self.run_dom(
+            "get_element",
+            {
+                "ref": ref,
+                "selector": selector,
+                "includeHtml": include_html,
+                "extractTable": extract_table_data,
+                "maxChars": max_chars,
+            },
+            window_id=window_id,
+            tab_index=tab_index,
+        )
+        if extract_table_data:
+            raw_html = str(data.get("outerHTML") or "")
+            data["table"] = extract_table(raw_html, table_format=table_format)
+            if not include_html:
+                data.pop("outerHTML", None)
+        elif not include_html:
+            data.pop("outerHTML", None)
+
+        data["window_id"] = meta["window_id"]
+        data["tab_index"] = meta["tab_index"]
+        return data
+
+    async def upload_file(
+        self,
+        paths: str | list[str],
+        *,
+        ref: str | None = None,
+        selector: str | None = None,
+        dropzone: bool = False,
+        window_id: int | None = None,
+        tab_index: int | None = None,
+    ) -> dict[str, Any]:
+        self._assert_writable("upload_file")
+        path_list = [paths] if isinstance(paths, str) else list(paths)
+        if not path_list:
+            raise SafariError("Provide at least one local file path to upload.")
+
+        max_bytes = get_max_upload_bytes()
+        total_bytes = 0
+        encoded_files: list[dict[str, str]] = []
+
+        for raw_path in path_list:
+            file_path = Path(raw_path).expanduser().resolve()
+            if not file_path.exists():
+                raise SafariError(f"Upload file not found: {file_path}")
+            if not file_path.is_file():
+                raise SafariError(f"Upload path is not a regular file: {file_path}")
+            size = file_path.stat().st_size
+            total_bytes += size
+            if total_bytes > max_bytes:
+                raise SafariError(
+                    f"Total upload size ({total_bytes} bytes) exceeds limit "
+                    f"({max_bytes} bytes; adjust SAFARI_MCP_MAX_UPLOAD_MB)."
+                )
+            mime, _ = mimetypes.guess_type(file_path.name)
+            encoded_files.append(
+                {
+                    "name": file_path.name,
+                    "mimeType": mime or "application/octet-stream",
+                    "base64": base64.b64encode(file_path.read_bytes()).decode("ascii"),
+                }
+            )
+
+        data, meta = await self.run_dom(
+            "upload_file",
+            {
+                "ref": ref,
+                "selector": selector,
+                "dropzone": dropzone,
+                "files": encoded_files,
+            },
+            window_id=window_id,
+            tab_index=tab_index,
+        )
+        data["total_bytes"] = total_bytes
+        data["window_id"] = meta["window_id"]
+        data["tab_index"] = meta["tab_index"]
+        return data
+
+    async def devtools(
+        self,
+        action: Literal["start", "stop", "console", "network", "clear"],
+        *,
+        level: str | None = None,
+        url_filter: str | None = None,
+        limit: int = 100,
+        window_id: int | None = None,
+        tab_index: int | None = None,
+    ) -> dict[str, Any]:
+        if action in ("start", "stop", "clear"):
+            self._assert_writable(f"devtools:{action}")
+        data, meta = await self.run_dom(
+            "devtools",
+            {
+                "action": action,
+                "level": level,
+                "urlFilter": url_filter,
+                "limit": limit,
+            },
+            window_id=window_id,
+            tab_index=tab_index,
+        )
+        data["window_id"] = meta["window_id"]
+        data["tab_index"] = meta["tab_index"]
+        return data
+
+    async def storage(
+        self,
+        kind: Literal["local", "session", "cookie"],
+        action: Literal["list", "get", "set", "remove", "clear"],
+        *,
+        key: str | None = None,
+        value: str | None = None,
+        max_chars: int = 4000,
+        window_id: int | None = None,
+        tab_index: int | None = None,
+    ) -> dict[str, Any]:
+        if action in ("set", "remove", "clear"):
+            self._assert_writable(f"storage:{action}")
+        data, meta = await self.run_dom(
+            "storage",
+            {
+                "kind": kind,
+                "action": action,
+                "key": key,
+                "value": value,
+                "maxChars": max_chars,
+            },
+            window_id=window_id,
+            tab_index=tab_index,
+        )
+        data["window_id"] = meta["window_id"]
+        data["tab_index"] = meta["tab_index"]
+        return data
+
+    async def dialog(
+        self,
+        action: Literal["install", "history", "clear", "restore"],
+        *,
+        mode: Literal["accept", "dismiss"] = "accept",
+        prompt_text: str = "",
+        once: bool = False,
+        window_id: int | None = None,
+        tab_index: int | None = None,
+    ) -> dict[str, Any]:
+        if action in ("install", "clear", "restore"):
+            self._assert_writable(f"dialog:{action}")
+        data, meta = await self.run_dom(
+            "dialog",
+            {
+                "action": action,
+                "mode": mode,
+                "promptText": prompt_text,
+                "once": once,
+            },
+            window_id=window_id,
+            tab_index=tab_index,
+        )
+        data["window_id"] = meta["window_id"]
+        data["tab_index"] = meta["tab_index"]
+        return data
+
     async def wait(
         self,
         *,
         text: str | None = None,
         text_gone: str | None = None,
         selector: str | None = None,
+        selector_gone: str | None = None,
+        url_contains: str | None = None,
+        url_changed: bool = False,
+        js_condition: str | None = None,
         load: bool = False,
         timeout_seconds: float = 10.0,
         poll_interval_seconds: float = 0.25,
@@ -549,10 +1157,30 @@ class SafariClient:
         tab_index: int | None = None,
         ignore_transient_errors: bool = False,
     ) -> dict[str, Any]:
-        if not any((text, text_gone, selector, load)):
-            raise SafariError(
-                "Specify at least one condition: text, text_gone, selector, or load=True."
+        if not any(
+            (
+                text,
+                text_gone,
+                selector,
+                selector_gone,
+                url_contains,
+                url_changed,
+                js_condition,
+                load,
             )
+        ):
+            raise SafariError(
+                "Specify at least one condition: text, text_gone, selector, selector_gone, "
+                "url_contains, url_changed=True, js_condition, or load=True."
+            )
+        if js_condition and not is_eval_js_allowed():
+            raise SafariError("js_condition is disabled by SAFARI_MCP_ALLOW_EVAL_JS=false.")
+
+        initial_url: str | None = None
+        if url_changed:
+            tab_info = await self._assert_tab_allowed(window_id, tab_index)
+            initial_url = str(tab_info.get("url", ""))
+
         timeout = min(max(timeout_seconds, 0.5), 60.0)
         interval = min(max(poll_interval_seconds, 0.1), 2.0)
         deadline = time.monotonic() + timeout
@@ -566,13 +1194,24 @@ class SafariClient:
                         "text": text,
                         "textGone": text_gone,
                         "selector": selector,
+                        "selectorGone": selector_gone,
+                        "urlContains": url_contains,
+                        "urlNotEqual": initial_url,
                         "load": load,
                     },
                     window_id=window_id,
                     tab_index=tab_index,
                 )
                 last_state = data
-                if data.get("ready"):
+                ready = bool(data.get("ready"))
+                if ready and js_condition:
+                    eval_res = await self._eval_js_sync_unchecked(
+                        js_condition,
+                        window_id=meta["window_id"],
+                        tab_index=meta["tab_index"],
+                    )
+                    ready = bool(eval_res.get("result"))
+                if ready:
                     return {
                         "ready": True,
                         "window_id": meta["window_id"],
@@ -601,24 +1240,13 @@ class SafariClient:
                 )
             await asyncio.sleep(interval)
 
-    async def eval_js(
+    async def _eval_js_sync_unchecked(
         self,
-        code: str,
+        stripped: str,
         *,
-        window_id: int | None = None,
-        tab_index: int | None = None,
+        window_id: int,
+        tab_index: int,
     ) -> dict[str, Any]:
-        if not is_eval_js_allowed():
-            raise SafariError("eval_js is disabled by SAFARI_MCP_ALLOW_EVAL_JS=false.")
-        stripped = code.strip()
-        if not stripped:
-            raise SafariError("JavaScript code cannot be empty.")
-
-        tab_info = await self._assert_tab_allowed(window_id, tab_index)
-
-        # First attempt wraps as expression (CSP-safe, no eval/new Function).
-        # If Safari returns null due to parse-time SyntaxError (e.g. multi-statement code
-        # with `return`), fall back once to statement-block mode.
         raw: Any = None
         meta: dict[str, Any] = {}
         for as_expr in (True, False):
@@ -626,8 +1254,8 @@ class SafariClient:
             meta = await self._runner(
                 {
                     "action": "run_js",
-                    "window_id": tab_info["window_id"],
-                    "tab_index": tab_info["tab_index"],
+                    "window_id": window_id,
+                    "tab_index": tab_index,
                     "code": wrapped,
                 },
                 30.0,
@@ -659,82 +1287,359 @@ class SafariClient:
             "result": envelope.get("data"),
         }
 
+    async def _run_async_js_job(
+        self,
+        *,
+        window_id: int,
+        tab_index: int,
+        start_scripts: list[str],
+        job_id: str,
+        timeout_seconds: float,
+        poll_interval_seconds: float = 0.15,
+    ) -> dict[str, Any]:
+        raw: Any = None
+        meta: dict[str, Any] = {}
+        for script in start_scripts:
+            meta = await self._runner(
+                {
+                    "action": "run_js",
+                    "window_id": window_id,
+                    "tab_index": tab_index,
+                    "code": script,
+                },
+                30.0,
+            )
+            raw = meta.get("result")
+            if isinstance(raw, str) and raw:
+                break
+
+        if not isinstance(raw, str) or not raw:
+            raise SafariError(
+                "Safari returned no result starting async JavaScript "
+                "(syntax error, Start Page, or restricted tab)."
+            )
+
+        timeout = min(max(timeout_seconds, 0.5), 120.0)
+        deadline = time.monotonic() + timeout
+        poll_code = wrap_poll_async_job(job_id)
+
+        while True:
+            poll_meta = await self._runner(
+                {
+                    "action": "run_js",
+                    "window_id": window_id,
+                    "tab_index": tab_index,
+                    "code": poll_code,
+                },
+                15.0,
+            )
+            poll_raw = poll_meta.get("result")
+            if not isinstance(poll_raw, str) or not poll_raw:
+                raise SafariError("Async JavaScript polling failed (page may have navigated).")
+            try:
+                envelope = json.loads(poll_raw)
+            except json.JSONDecodeError as exc:
+                raise SafariError(f"Malformed async JS response: {poll_raw[:200]}") from exc
+
+            if not envelope.get("ok"):
+                raise SafariError(f"JavaScript error: {envelope.get('error')}")
+            if not envelope.get("pending"):
+                return {
+                    "window_id": poll_meta["window_id"],
+                    "tab_index": poll_meta["tab_index"],
+                    "url": poll_meta.get("url", ""),
+                    "title": poll_meta.get("title", ""),
+                    "is_undefined": bool(envelope.get("isUndefined")),
+                    "result": envelope.get("data"),
+                }
+
+            if time.monotonic() >= deadline:
+                raise SafariError(f"Async JavaScript timed out after {timeout:.1f}s.")
+            await asyncio.sleep(poll_interval_seconds)
+
+    async def eval_js(
+        self,
+        code: str,
+        *,
+        await_promise: bool = False,
+        timeout_seconds: float = 15.0,
+        window_id: int | None = None,
+        tab_index: int | None = None,
+    ) -> dict[str, Any]:
+        self._assert_writable("eval_js")
+        if not is_eval_js_allowed():
+            raise SafariError("eval_js is disabled by SAFARI_MCP_ALLOW_EVAL_JS=false.")
+        stripped = code.strip()
+        if not stripped:
+            raise SafariError("JavaScript code cannot be empty.")
+
+        tab_info = await self._assert_tab_allowed(window_id, tab_index)
+
+        if not await_promise:
+            return await self._eval_js_sync_unchecked(
+                stripped,
+                window_id=tab_info["window_id"],
+                tab_index=tab_info["tab_index"],
+            )
+
+        job_id = uuid.uuid4().hex
+        return await self._run_async_js_job(
+            window_id=tab_info["window_id"],
+            tab_index=tab_info["tab_index"],
+            start_scripts=[
+                wrap_eval_js_async(stripped, job_id, as_expression=True),
+                wrap_eval_js_async(stripped, job_id, as_expression=False),
+            ],
+            job_id=job_id,
+            timeout_seconds=timeout_seconds,
+        )
+
+    async def download(
+        self,
+        save_path: str,
+        *,
+        url: str | None = None,
+        source: Literal["url", "page_html", "page_markdown", "page_text"] = "url",
+        reader_mode: bool = False,
+        timeout_seconds: float = 30.0,
+        window_id: int | None = None,
+        tab_index: int | None = None,
+    ) -> dict[str, Any]:
+        dest = Path(save_path).expanduser().resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        if source in ("page_html", "page_markdown", "page_text"):
+            data, meta = await self.run_dom(
+                "snapshot",
+                {
+                    "interactiveOnly": False,
+                    "maxElements": 1,
+                    "maxTextChars": 100000,
+                    "includeHtml": source != "page_text",
+                },
+                window_id=window_id,
+                tab_index=tab_index,
+            )
+            if source == "page_html":
+                content = str(data.get("html") or "")
+            elif source == "page_markdown":
+                content, _ = html_to_markdown(
+                    str(data.get("html") or ""),
+                    reader_mode=reader_mode,
+                    max_chars=2_000_000,
+                )
+            else:
+                content = str(data.get("text") or "")
+
+            payload_bytes = content.encode("utf-8")
+            dest.write_bytes(payload_bytes)
+            return {
+                "saved": True,
+                "source": source,
+                "path": str(dest),
+                "bytes": len(payload_bytes),
+                "url": meta.get("url", ""),
+                "title": meta.get("title", ""),
+                "window_id": meta["window_id"],
+                "tab_index": meta["tab_index"],
+            }
+
+        if source != "url":
+            raise SafariError(f"Unsupported download source: {source}")
+
+        tab_info = await self._assert_tab_allowed(window_id, tab_index)
+        target_url = normalize_navigation_url(url) if url else str(tab_info.get("url", ""))
+        if not target_url:
+            raise SafariError("Provide 'url' or open a web page in the target tab.")
+        self._assert_url_allowed(target_url)
+
+        max_bytes = get_max_download_bytes()
+        job_id = uuid.uuid4().hex
+        res = await self._run_async_js_job(
+            window_id=tab_info["window_id"],
+            tab_index=tab_info["tab_index"],
+            start_scripts=[wrap_fetch_download_job(target_url, job_id, max_bytes)],
+            job_id=job_id,
+            timeout_seconds=timeout_seconds,
+        )
+        payload = res.get("result") or {}
+        if not isinstance(payload, dict) or "base64" not in payload:
+            raise SafariError("Download job did not return file bytes.")
+        raw_bytes = base64.b64decode(payload["base64"])
+        dest.write_bytes(raw_bytes)
+        return {
+            "saved": True,
+            "source": "url",
+            "path": str(dest),
+            "bytes": len(raw_bytes),
+            "status": payload.get("status"),
+            "content_type": payload.get("contentType"),
+            "url": payload.get("url", target_url),
+            "window_id": tab_info["window_id"],
+            "tab_index": tab_info["tab_index"],
+        }
+
     async def screenshot(
         self,
         *,
         window_id: int | None = None,
+        tab_index: int | None = None,
+        target: Literal["window", "viewport", "element", "full_page"] = "window",
+        ref: str | None = None,
+        selector: str | None = None,
+        annotate: bool = False,
         max_width: int = 1280,
         image_format: Literal["jpeg", "png"] = "jpeg",
         quality: int = 80,
     ) -> tuple[bytes, Literal["jpeg", "png"], dict[str, Any]]:
-        if sys.platform != "darwin":
-            raise SafariError("safari-mcp screenshots require macOS.")
+        if target == "element" and not (ref or selector):
+            raise SafariError("Provide 'ref' or 'selector' when target='element'.")
 
-        # Verify target window exists and its active tab is not blocked.
-        tab_info = await self._assert_tab_allowed(window_id, None)
+        # Verify target tab exists and is allowed by policy.
+        tab_info = await self._assert_tab_allowed(window_id, tab_index)
         target_win = tab_info["window_id"]
+        target_tab = tab_info["tab_index"]
 
-        with tempfile.TemporaryDirectory(prefix="safari-mcp-") as tmpdir:
-            png_path = Path(tmpdir) / "capture.png"
-            proc = await asyncio.create_subprocess_exec(
-                "screencapture",
-                "-x",
-                "-o",
-                "-l",
-                str(target_win),
-                str(png_path),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+        switched_from: int | None = None
+        if tab_index is not None:
+            switch_res = await self._runner(
+                {"action": "switch_tab_silent", "window_id": target_win, "tab_index": target_tab},
+                15.0,
             )
-            try:
-                _, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
-            except TimeoutError as exc:
-                proc.kill()
-                await proc.wait()
-                raise SafariError("screencapture timed out after 15s.") from exc
+            prev_idx = switch_res.get("previous_tab_index")
+            if isinstance(prev_idx, int) and prev_idx != target_tab:
+                switched_from = prev_idx
+                await asyncio.sleep(0.15)
 
-            if proc.returncode != 0 or not png_path.exists() or png_path.stat().st_size == 0:
-                err_msg = stderr.decode("utf-8", errors="replace").strip()
-                raise SafariError(
-                    "Failed to capture Safari window screenshot. Ensure Safari window is visible "
-                    "and grant Screen Recording permission in System Settings → Privacy & Security "
-                    f"→ Screen & System Audio Recording. ({err_msg or 'empty capture'})"
+        annotated = False
+        try:
+            if annotate:
+                await self.run_dom(
+                    "annotate_show",
+                    {"refresh": False},
+                    window_id=target_win,
+                    tab_index=target_tab,
                 )
+                annotated = True
+                await asyncio.sleep(0.05)
 
-            raw_bytes = png_path.read_bytes()
+            if target == "window":
+                raw_png = await self._capture_runner(target_win)
+            elif target in ("viewport", "element"):
+                bounds_res = await self._runner(
+                    {"action": "get_window_bounds", "window_id": target_win},
+                    15.0,
+                )
+                metrics, _ = await self.run_dom(
+                    "viewport_metrics",
+                    {
+                        "ref": ref if target == "element" else None,
+                        "selector": selector if target == "element" else None,
+                        "scrollIntoView": target == "element",
+                    },
+                    window_id=target_win,
+                    tab_index=target_tab,
+                )
+                if target == "element":
+                    await asyncio.sleep(0.08)
+                window_png = await self._capture_runner(target_win)
+                raw_png = crop_window_image(
+                    window_png,
+                    win_bounds=bounds_res["bounds"],
+                    viewport=metrics,
+                    element_rect=metrics.get("elementRect") if target == "element" else None,
+                )
+            elif target == "full_page":
+                bounds_res = await self._runner(
+                    {"action": "get_window_bounds", "window_id": target_win},
+                    15.0,
+                )
+                init_metrics, _ = await self.run_dom(
+                    "viewport_metrics",
+                    {},
+                    window_id=target_win,
+                    tab_index=target_tab,
+                )
+                orig_x = int(init_metrics.get("scrollX") or 0)
+                orig_y = int(init_metrics.get("scrollY") or 0)
+                vp_h = max(1, int(init_metrics.get("innerHeight") or 800))
+                scroll_h = max(vp_h, int(init_metrics.get("scrollHeight") or vp_h))
 
-        encoded = _resize_image(
-            raw_bytes,
+                slices: list[tuple[bytes, float, float]] = []
+                try:
+                    pos, _ = await self.run_dom(
+                        "scroll_to",
+                        {"x": orig_x, "y": 0},
+                        window_id=target_win,
+                        tab_index=target_tab,
+                    )
+                    await asyncio.sleep(0.08)
+                    curr_y = int(pos.get("y") or 0)
+                    first_win = await self._capture_runner(target_win)
+                    first_crop = crop_window_image(
+                        first_win,
+                        win_bounds=bounds_res["bounds"],
+                        viewport=init_metrics,
+                    )
+                    slices.append((first_crop, float(vp_h), float(vp_h)))
+
+                    max_slices = 15
+                    while curr_y + vp_h < scroll_h and len(slices) < max_slices:
+                        next_pos, _ = await self.run_dom(
+                            "scroll_to",
+                            {"x": orig_x, "y": curr_y + vp_h},
+                            window_id=target_win,
+                            tab_index=target_tab,
+                        )
+                        actual_y = int(next_pos.get("y") or 0)
+                        delta_y = actual_y - curr_y
+                        if delta_y <= 0:
+                            break
+                        await asyncio.sleep(0.08)
+                        win_png = await self._capture_runner(target_win)
+                        cropped = crop_window_image(
+                            win_png,
+                            win_bounds=bounds_res["bounds"],
+                            viewport=init_metrics,
+                        )
+                        slices.append((cropped, float(delta_y), float(vp_h)))
+                        curr_y = actual_y
+                finally:
+                    with contextlib.suppress(SafariError):
+                        await self.run_dom(
+                            "scroll_to",
+                            {"x": orig_x, "y": orig_y},
+                            window_id=target_win,
+                            tab_index=target_tab,
+                        )
+
+                raw_png = stitch_vertical_images(slices)
+            else:
+                raise SafariError(f"Unsupported screenshot target: {target}")
+        finally:
+            if annotated:
+                with contextlib.suppress(SafariError):
+                    await self.run_dom(
+                        "annotate_clear",
+                        {},
+                        window_id=target_win,
+                        tab_index=target_tab,
+                    )
+            if switched_from is not None:
+                with contextlib.suppress(SafariError):
+                    await self._runner(
+                        {
+                            "action": "switch_tab_silent",
+                            "window_id": target_win,
+                            "tab_index": switched_from,
+                        },
+                        10.0,
+                    )
+
+        encoded = resize_image(
+            raw_png,
             max_width=max(200, min(max_width, 4096)),
             image_format=image_format,
             quality=max(20, min(quality, 95)),
         )
         return encoded, image_format, tab_info
-
-
-def _resize_image(
-    png_bytes: bytes,
-    *,
-    max_width: int,
-    image_format: Literal["jpeg", "png"],
-    quality: int,
-) -> bytes:
-    with PILImage.open(io.BytesIO(png_bytes)) as img:
-        if img.width > max_width:
-            ratio = max_width / img.width
-            new_size = (max_width, max(1, round(img.height * ratio)))
-            img = img.resize(new_size, PILImage.Resampling.LANCZOS)
-
-        buf = io.BytesIO()
-        if image_format == "jpeg":
-            if img.mode in ("RGBA", "LA", "P"):
-                background = PILImage.new("RGB", img.size, (255, 255, 255))
-                converted = img.convert("RGBA")
-                background.paste(converted, mask=converted.split()[-1])
-                img = background
-            elif img.mode != "RGB":
-                img = img.convert("RGB")
-            img.save(buf, format="JPEG", quality=quality, optimize=True)
-        else:
-            img.save(buf, format="PNG", optimize=True)
-        return buf.getvalue()
