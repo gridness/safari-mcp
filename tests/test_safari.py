@@ -34,6 +34,8 @@ from safari_cli.safari import (
     ReadOnlyModeError,
     SafariClient,
     SafariError,
+    SafariValidationError,
+    _looks_like_js_statements,
     _resize_image,
     _translate_jxa_error,
     format_snapshot,
@@ -536,6 +538,18 @@ async def test_upload_file_reads_encodes_and_enforces_limit(
         await client.upload_file(str(big), selector="input[type=file]")
 
 
+def test_looks_like_js_statements() -> None:
+    assert _looks_like_js_statements("const x = 40; return x + 2;") is True
+    assert _looks_like_js_statements("// probe\nlet a = 1;\nreturn a;") is True
+    assert _looks_like_js_statements("window.__x = 1;\nreturn window.__x;") is True
+    assert _looks_like_js_statements("return { ok: true };") is True
+    assert _looks_like_js_statements("document.title") is False
+    assert _looks_like_js_statements("await fetch('/me')") is False
+    assert _looks_like_js_statements("(() => { const x = /don't;stop/; return x; })()") is False
+    assert _looks_like_js_statements("arr.map(x => { const y = x; return y; })") is False
+    assert _looks_like_js_statements("{ a: 1, b: 2 }") is False
+
+
 async def test_eval_js_sync_and_async_promise() -> None:
     attempts: list[str] = []
 
@@ -573,8 +587,8 @@ async def test_eval_js_sync_and_async_promise() -> None:
                         {"ok": True, "pending": False, "isUndefined": False, "data": {"user": "ok"}}
                     ),
                 }
-            # Sync expression fallback test
-            if len(attempts) == 1:
+            # Fallback case when expression attempt returns empty
+            if "fallback_needed" in code and "return (\n" in code:
                 return {
                     "window_id": 7,
                     "tab_index": 2,
@@ -592,12 +606,97 @@ async def test_eval_js_sync_and_async_promise() -> None:
         raise AssertionError(payload)
 
     client = SafariClient(runner=runner)
+    # Statement block skips wasted expression attempt (1 run_js call, not 2)
     res = await client.eval_js("const x = 40; return x + 2;")
-    assert len(attempts) == 2
+    assert len(attempts) == 1
+    assert "return (\n" not in attempts[0]
     assert res["result"] == 42
+
+    # Fallback still recovers if first mode fails
+    fb_start = len(attempts)
+    fb_res = await client.eval_js("fallback_needed")
+    assert len(attempts) - fb_start == 2
+    assert fb_res["result"] == 42
 
     async_res = await client.eval_js("await fetch('/me')", await_promise=True, timeout_seconds=3.0)
     assert async_res["result"] == {"user": "ok"}
+
+
+async def test_run_dom_reuses_injected_engine_and_recovers_after_navigation() -> None:
+    js_payloads: list[str] = []
+    call_idx = 0
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        nonlocal call_idx
+        if payload["action"] == "get_tab_info":
+            return {"window_id": 3, "tab_index": 1, "title": "App", "url": "https://example.com"}
+        if payload["action"] == "run_js":
+            call_idx += 1
+            code = payload["code"]
+            js_payloads.append(code)
+            # Simulate page navigation wiping window.__safariCli on call #3
+            if call_idx == 3:
+                return {
+                    "window_id": 3,
+                    "tab_index": 1,
+                    "title": "App",
+                    "url": "https://example.com/next",
+                    "result": json.dumps({"ok": False, "needsEngine": True}),
+                }
+            return {
+                "window_id": 3,
+                "tab_index": 1,
+                "title": "App",
+                "url": "https://example.com",
+                "result": json.dumps({"ok": True, "data": {"ready": True}}),
+            }
+        raise AssertionError(payload)
+
+    client = SafariClient(runner=runner)
+    await client.run_dom("wait_check", {"load": True})
+    await client.run_dom("wait_check", {"load": True})
+    await client.run_dom("wait_check", {"load": True})
+
+    # Call 1 injects full dom.js; Call 2 uses short fast-path; Call 3 misses -> Call 4 reinjects
+    assert len(js_payloads) == 4
+    assert len(js_payloads[0]) > 10000
+    assert len(js_payloads[1]) < 500
+    assert len(js_payloads[2]) < 500
+    assert len(js_payloads[3]) > 10000
+
+
+async def test_wait_min_text_and_devtools_options_validation() -> None:
+    seen_args: list[str] = []
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if payload["action"] == "get_tab_info":
+            return {"window_id": 4, "tab_index": 1, "title": "SPA", "url": "https://example.com"}
+        if payload["action"] == "run_js":
+            seen_args.append(payload["code"])
+            return {
+                "window_id": 4,
+                "tab_index": 1,
+                "title": "SPA",
+                "url": "https://example.com",
+                "result": json.dumps(
+                    {"ok": True, "data": {"ready": True, "readyState": "complete"}}
+                ),
+            }
+        raise AssertionError(payload)
+
+    client = SafariClient(runner=runner)
+    with pytest.raises(SafariValidationError, match="min_text"):
+        await client.wait(min_text=0)
+    with pytest.raises(SafariValidationError, match="max_body"):
+        await client.devtools("start", max_body=60000)
+
+    res = await client.wait(min_text=50)
+    assert res["ready"] is True
+    assert '"minText": 50' in seen_args[0]
+
+    await client.devtools("start", max_body=12000, url_filter="/ajax/")
+    assert '"maxBodyChars": 12000' in seen_args[-1]
+    assert '"urlFilter": "/ajax/"' in seen_args[-1]
 
 
 async def test_eval_js_disabled_by_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -701,8 +800,8 @@ async def test_screenshot_full_page_annotate_and_tab_restore() -> None:
                 }
             elif 'dispatch("scroll_to"' in code:
                 # Parse target y from dispatch call
-                args_str = code.split('dispatch("scroll_to", ', 1)[1].rsplit(");", 1)[0]
-                target_y = json.loads(args_str)["y"]
+                tail = code.split('dispatch("scroll_to", ', 1)[1]
+                target_y = json.JSONDecoder().raw_decode(tail)[0]["y"]
                 scroll_y = min(max(0, target_y), 600)  # max scroll = 1000 - 400 = 600
                 events.append(f"scroll_to:{scroll_y}")
                 data = {"x": 0, "y": scroll_y, "scrollHeight": 1000, "innerHeight": 400}

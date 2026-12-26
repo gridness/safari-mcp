@@ -350,12 +350,16 @@ const win = {
   prompt: () => {
     throw new Error("native prompt should be stubbed");
   },
-  fetch: async () => ({
+  fetch: async (url) => ({
     status: 200,
     ok: true,
     headers: { get: () => "application/json" },
     clone() {
-      return { text: async () => '{"ok":true}' };
+      const payload =
+        typeof url === "string" && url.includes("big")
+          ? JSON.stringify({ data: "x".repeat(2500) })
+          : '{"ok":true}';
+      return { text: async () => payload };
     },
   }),
 };
@@ -455,11 +459,15 @@ assert.strictEqual(formRes.ok, true);
 assert.strictEqual(formRes.data.succeeded, 2);
 assert.strictEqual(searchInput.value, "batched");
 
-// 9. Wait check: urlContains, urlNotEqual, selectorGone
+// 9. Wait check: urlContains, urlNotEqual, selectorGone, minText
 const w1 = dispatch("wait_check", { urlContains: "dashboard", urlNotEqual: "https://other/" });
 assert.strictEqual(w1.data.ready, true);
 const w2 = dispatch("wait_check", { selectorGone: "#search" });
 assert.strictEqual(w2.data.ready, false);
+const w3 = dispatch("wait_check", { minText: 5 });
+assert.strictEqual(w3.data.ready, true);
+const w4 = dispatch("wait_check", { minText: 50 });
+assert.strictEqual(w4.data.ready, false);
 
 // 10. Annotate show & clear
 const annShow = dispatch("annotate_show", { refresh: true });
@@ -469,45 +477,70 @@ assert.ok(doc.getElementById("__safari_cli_som_overlay"));
 dispatch("annotate_clear", {});
 assert.strictEqual(doc.getElementById("__safari_cli_som_overlay"), null);
 
-// 11. DevTools console + network (retroactive + hooked)
-const netBefore = dispatch("devtools", { action: "network", urlFilter: "/api/" });
-assert.strictEqual(netBefore.data.resourceCount, 1);
-dispatch("devtools", { action: "start" });
-ctx.console.error("boom", 42);
-win.fetch("https://app.example.com/api/v2/save", { method: "POST" });
-const logs = dispatch("devtools", { action: "console", level: "error" });
-assert.strictEqual(logs.data.entries.length, 1);
-assert.ok(logs.data.entries[0].text.includes("boom 42"));
-const netAfter = dispatch("devtools", { action: "network" });
-assert.strictEqual(netAfter.data.hookedCount, 1);
-assert.strictEqual(netAfter.data.hookedEntries[0].method, "POST");
-dispatch("devtools", { action: "stop" });
+// 11. DevTools console + network (retroactive + hooked + maxBodyChars + capture urlFilter)
+(async () => {
+  const netBefore = dispatch("devtools", { action: "network", urlFilter: "/api/" });
+  assert.strictEqual(netBefore.data.resourceCount, 1);
+  const started = dispatch("devtools", {
+    action: "start",
+    maxBodyChars: 3000,
+    urlFilter: "/api/",
+  });
+  assert.strictEqual(started.data.maxBodyChars, 3000);
+  assert.strictEqual(started.data.urlFilter, "/api/");
+  ctx.console.error("boom", 42);
+  await win.fetch("https://app.example.com/static/skip.json");
+  await win.fetch("https://app.example.com/api/v2/big", { method: "POST" });
+  // Allow cloned response text promise microtask to settle
+  await new Promise((r) => setImmediate(r));
+  const logs = dispatch("devtools", { action: "console", level: "error" });
+  assert.strictEqual(logs.data.entries.length, 1);
+  assert.ok(logs.data.entries[0].text.includes("boom 42"));
+  const netAfter = dispatch("devtools", { action: "network" });
+  assert.strictEqual(netAfter.data.hookedCount, 1);
+  assert.strictEqual(netAfter.data.hookedEntries[0].method, "POST");
+  assert.ok(netAfter.data.hookedEntries[0].responseSnippet.length > 2000);
+  // Updating config while active works in-place
+  const updated = dispatch("devtools", { action: "start", maxBodyChars: 0, urlFilter: "" });
+  assert.strictEqual(updated.data.alreadyActive, true);
+  assert.strictEqual(updated.data.maxBodyChars, 0);
+  assert.strictEqual(updated.data.urlFilter, null);
+  await win.fetch("https://app.example.com/static/now-captured.json");
+  await new Promise((r) => setImmediate(r));
+  const netUpdated = dispatch("devtools", { action: "network" });
+  assert.strictEqual(netUpdated.data.hookedCount, 2);
+  assert.strictEqual(netUpdated.data.hookedEntries[1].responseSnippet, null);
+  dispatch("devtools", { action: "stop" });
 
-// 12. Storage (local + cookie)
-dispatch("storage", { kind: "local", action: "set", key: "theme", value: "dark" });
-assert.strictEqual(
-  dispatch("storage", { kind: "local", action: "get", key: "theme" }).data.value,
-  "dark"
-);
-dispatch("storage", { kind: "cookie", action: "set", key: "sid", value: "abc123" });
-assert.strictEqual(
-  dispatch("storage", { kind: "cookie", action: "get", key: "sid" }).data.value,
-  "abc123"
-);
-dispatch("storage", { kind: "cookie", action: "remove", key: "sid" });
-assert.strictEqual(
-  dispatch("storage", { kind: "cookie", action: "get", key: "sid" }).data.found,
-  false
-);
+  // 12. Storage (local + cookie)
+  dispatch("storage", { kind: "local", action: "set", key: "theme", value: "dark" });
+  assert.strictEqual(
+    dispatch("storage", { kind: "local", action: "get", key: "theme" }).data.value,
+    "dark"
+  );
+  dispatch("storage", { kind: "cookie", action: "set", key: "sid", value: "abc123" });
+  assert.strictEqual(
+    dispatch("storage", { kind: "cookie", action: "get", key: "sid" }).data.value,
+    "abc123"
+  );
+  dispatch("storage", { kind: "cookie", action: "remove", key: "sid" });
+  assert.strictEqual(
+    dispatch("storage", { kind: "cookie", action: "get", key: "sid" }).data.found,
+    false
+  );
 
-// 13. Dialog stubbing
-dispatch("dialog", { action: "install", mode: "accept", promptText: "yes-please" });
-win.alert("Heads up");
-assert.strictEqual(win.confirm("Proceed?"), true);
-assert.strictEqual(win.prompt("Reason?"), "yes-please");
-const hist = dispatch("dialog", { action: "history" });
-assert.strictEqual(hist.data.history.length, 3);
-assert.strictEqual(hist.data.history[2].response, "yes-please");
-dispatch("dialog", { action: "restore" });
+  // 13. Dialog stubbing
+  dispatch("dialog", { action: "install", mode: "accept", promptText: "yes-please" });
+  win.alert("Heads up");
+  assert.strictEqual(win.confirm("Proceed?"), true);
+  assert.strictEqual(win.prompt("Reason?"), "yes-please");
+  const hist = dispatch("dialog", { action: "history" });
+  assert.strictEqual(hist.data.history.length, 3);
+  assert.strictEqual(hist.data.history[2].response, "yes-please");
+  dispatch("dialog", { action: "restore" });
 
-console.log(JSON.stringify({ ok: true, tests: 13 }));
+  console.log(JSON.stringify({ ok: true, tests: 13 }));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -26,6 +26,7 @@ from safari_cli.cli_output import (
     EXIT_PERMISSION,
     EXIT_TIMEOUT,
     EXIT_USAGE,
+    render_status_text,
 )
 from safari_cli.policy import (
     ALLOW_EVAL_JS_ENV,
@@ -367,10 +368,35 @@ def test_status_tabs_open_focus_close_and_window(monkeypatch: pytest.MonkeyPatch
     assert st_json["window_count"] == 1
     assert st_json["tab_count"] == 2
     assert st_json["js_apple_events"] == "ok"
+    assert isinstance(st_json["skills"], list) and len(st_json["skills"]) >= 1
 
     st_txt = runner.invoke(app, ["status", "--text"])
     assert st_txt.exit_code == 0
     assert "Apple Events JS: ok" in st_txt.stdout
+    assert "Skill:" in st_txt.stdout
+
+    outdated_txt = render_status_text(
+        {
+            "version": "0.3.0",
+            "platform": "darwin",
+            "safari_running": True,
+            "window_count": 1,
+            "tab_count": 1,
+            "automation_permission": "ok",
+            "js_apple_events": "ok",
+            "policy": {},
+            "skills": [
+                {
+                    "target": "agents",
+                    "state": "outdated",
+                    "installed_version": "0.2.0",
+                    "bundled_version": "0.3.0",
+                }
+            ],
+        }
+    )
+    assert "agents=outdated (0.2.0->0.3.0)" in outdated_txt
+    assert "safari skill install" in outdated_txt
 
     tabs = runner.invoke(app, ["tabs", "--domain", "docs.example.com"])
     assert tabs.exit_code == 0
@@ -515,7 +541,7 @@ def test_interactions_devtools_storage_dialog(
     commands: list[tuple[list[str], str | None]] = [
         (["nav", "example.com", "--no-wait"], None),
         (["nav", "--back", "--no-wait"], None),
-        (["wait", "--has-text", "Hello", "--load"], None),
+        (["wait", "--has-text", "Hello", "--min-text", "50", "--load"], None),
         (["click", "e1", "--double", "--mod", "meta"], None),
         (["fill", "e2", "alice@example.com", "--submit"], None),
         (["fill", "--selector", "#q", "search term", "--type"], None),
@@ -529,7 +555,7 @@ def test_interactions_devtools_storage_dialog(
         (["check", "e5", "--off"], None),
         (["drag", "e6", "--dx", "40", "--dy", "0"], None),
         (["upload", str(sample), "--ref", "e7"], None),
-        (["devtools", "start"], None),
+        (["devtools", "start", "--max-body", "12000", "--url-filter", "/api/"], None),
         (["devtools", "console", "--level", "error"], None),
         (["devtools", "network", "--url-filter", "api"], None),
         (["devtools", "clear"], None),

@@ -14,6 +14,7 @@ import base64
 import contextlib
 import json
 import mimetypes
+import re
 import sys
 import tempfile
 import time
@@ -43,9 +44,35 @@ from safari_cli.policy import (
     policy_summary,
     should_redact_blocked_tabs,
 )
+from safari_cli.skill_cmd import inspect_skill_status, resolve_target_dirs
 
 BridgeRunner = Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]
 CaptureRunner = Callable[[int], Awaitable[bytes]]
+
+DOM_ENGINE_VERSION = 3
+
+_JS_STATEMENT_KEYWORDS = frozenset(
+    {
+        "const",
+        "let",
+        "var",
+        "return",
+        "if",
+        "for",
+        "while",
+        "do",
+        "switch",
+        "try",
+        "throw",
+        "debugger",
+        "with",
+    }
+)
+_JS_REGEX_PREFIX_KEYWORDS = frozenset(
+    {"return", "case", "throw", "typeof", "in", "of", "void", "delete", "new", "yield", "await"}
+)
+_JS_REGEX_PREFIX_CHARS = set("=(,:;[{!?&|~+-*%^<>")
+_JS_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
 
 WINDOW_PRESETS: dict[str, tuple[int, int]] = {
     "mobile": (390, 844),
@@ -166,6 +193,112 @@ def normalize_navigation_url(raw_url: str) -> str:
     if "://" not in url and not lower.startswith("about:"):
         url = f"https://{url}"
     return url
+
+
+def _looks_like_js_statements(code: str) -> bool:
+    """Heuristically detect JS statement blocks so eval avoids a wasted expression attempt."""
+    n = len(code)
+    i = 0
+    depth = 0
+    saw_top_level_semi = False
+    last_token = ""
+
+    while i < n:
+        ch = code[i]
+        if ch.isspace():
+            i += 1
+            continue
+
+        # Line comment
+        if ch == "/" and i + 1 < n and code[i + 1] == "/":
+            nl = code.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+
+        # Block comment
+        if ch == "/" and i + 1 < n and code[i + 1] == "*":
+            end = code.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+
+        if depth == 0 and saw_top_level_semi:
+            return True
+
+        # String or template literal
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            while i < n:
+                c = code[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            last_token = "lit"
+            continue
+
+        # Regex literal
+        if ch == "/" and (
+            last_token == ""
+            or last_token in _JS_REGEX_PREFIX_CHARS
+            or last_token in _JS_REGEX_PREFIX_KEYWORDS
+        ):
+            i += 1
+            in_class = False
+            while i < n:
+                c = code[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    i += 1
+                    while i < n and code[i].isalpha():
+                        i += 1
+                    break
+                elif c == "\n":
+                    break
+                i += 1
+            last_token = "lit"
+            continue
+
+        if ch in "([{":
+            depth += 1
+            last_token = ch
+            i += 1
+            continue
+
+        if ch in ")]}":
+            depth = max(0, depth - 1)
+            last_token = ch
+            i += 1
+            continue
+
+        if ch == ";" and depth == 0:
+            saw_top_level_semi = True
+            last_token = ch
+            i += 1
+            continue
+
+        ident = _JS_IDENT_RE.match(code, i)
+        if ident:
+            word = ident.group(0)
+            if depth == 0 and word in _JS_STATEMENT_KEYWORDS and last_token != ".":
+                return True
+            last_token = word
+            i = ident.end()
+            continue
+
+        last_token = ch
+        i += 1
+
+    return False
 
 
 def wrap_eval_js(code: str, *, as_expression: bool) -> str:
@@ -396,6 +529,7 @@ class SafariClient:
         self._runner = runner or self._default_run_bridge
         self._capture_runner = capture_runner or self._default_capture_window
         self._dom_js = _load_asset_text("dom.js")
+        self._engine_tabs: set[tuple[int, int]] = set()
 
     async def _default_run_bridge(
         self,
@@ -518,6 +652,12 @@ class SafariClient:
     async def status(self, *, probe_js: bool = True) -> dict[str, Any]:
         """Inspect Safari availability, Apple Events JS readiness, and active guardrails."""
         pol = policy_summary()
+        skill_targets: list[dict[str, Any]] = []
+        for label, skill_dir in resolve_target_dirs("all"):
+            st = inspect_skill_status(label, skill_dir)
+            if label == "agents" or st["state"] != "not_installed":
+                skill_targets.append(st)
+
         result: dict[str, Any] = {
             "version": __version__,
             "platform": sys.platform,
@@ -528,6 +668,7 @@ class SafariClient:
             "js_apple_events": "untested",
             "js_error": None,
             "policy": pol,
+            "skills": skill_targets,
         }
         try:
             tab_data = await self._runner({"action": "list_tabs"}, 15.0)
@@ -822,31 +963,68 @@ class SafariClient:
         timeout: float = 30.0,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         tab_info = await self._assert_tab_allowed(window_id, tab_index)
-        js_code = (
-            f"{self._dom_js}\n"
-            f"window.__safariCli.dispatch({json.dumps(command)}, {json.dumps(args or {})});"
+        wid = int(tab_info["window_id"])
+        tidx = int(tab_info["tab_index"])
+        tab_key = (wid, tidx)
+        dispatch_call = (
+            f"window.__safariCli.dispatch({json.dumps(command)}, {json.dumps(args or {})})"
         )
-        res = await self._runner(
-            {
-                "action": "run_js",
-                "window_id": tab_info["window_id"],
-                "tab_index": tab_info["tab_index"],
-                "code": js_code,
-            },
-            timeout,
-        )
-        raw = res.get("result")
-        if raw is None or raw == "":
-            raise SafariError(
-                "Safari could not execute JavaScript in this tab "
-                "(Start Page, PDF viewer, or restricted page). Navigate to a web page first."
+
+        res: dict[str, Any] | None = None
+        envelope: dict[str, Any] | None = None
+
+        if tab_key in self._engine_tabs:
+            fast_code = (
+                f"(window.__safariCli && window.__safariCli.version === {DOM_ENGINE_VERSION}) "
+                f"? {dispatch_call} "
+                ": JSON.stringify({ok:false,needsEngine:true});"
             )
-        if not isinstance(raw, str):
-            raise SafariError(f"Unexpected DOM response type: {type(raw).__name__}")
-        try:
-            envelope = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise SafariError(f"Malformed DOM response: {raw[:200]}") from exc
+            fast_res = await self._runner(
+                {
+                    "action": "run_js",
+                    "window_id": wid,
+                    "tab_index": tidx,
+                    "code": fast_code,
+                },
+                timeout,
+            )
+            fast_raw = fast_res.get("result")
+            if isinstance(fast_raw, str) and fast_raw:
+                try:
+                    fast_env = json.loads(fast_raw)
+                except json.JSONDecodeError:
+                    fast_env = None
+                if isinstance(fast_env, dict) and not fast_env.get("needsEngine"):
+                    res = fast_res
+                    envelope = fast_env
+            if envelope is None:
+                self._engine_tabs.discard(tab_key)
+
+        if res is None or envelope is None:
+            js_code = f"{self._dom_js}\n{dispatch_call};"
+            res = await self._runner(
+                {
+                    "action": "run_js",
+                    "window_id": wid,
+                    "tab_index": tidx,
+                    "code": js_code,
+                },
+                timeout,
+            )
+            raw = res.get("result")
+            if raw is None or raw == "":
+                raise SafariError(
+                    "Safari could not execute JavaScript in this tab "
+                    "(Start Page, PDF viewer, or restricted page). Navigate to a web page first."
+                )
+            if not isinstance(raw, str):
+                raise SafariError(f"Unexpected DOM response type: {type(raw).__name__}")
+            try:
+                envelope = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise SafariError(f"Malformed DOM response: {raw[:200]}") from exc
+            self._engine_tabs.add(tab_key)
+
         if not envelope.get("ok"):
             raise _classify_dom_error(str(envelope.get("error") or "DOM command failed."))
         return envelope["data"], res
@@ -889,6 +1067,7 @@ class SafariClient:
 
         target_win = info["window_id"]
         target_tab = info["tab_index"]
+        self._engine_tabs.discard((int(target_win), int(target_tab)))
         if wait_until_loaded:
             await asyncio.sleep(0.15)
             await self.wait(
@@ -1276,19 +1455,25 @@ class SafariClient:
         level: str | None = None,
         url_filter: str | None = None,
         limit: int = 100,
+        max_body: int | None = None,
         window_id: int | None = None,
         tab_index: int | None = None,
     ) -> dict[str, Any]:
         if action in ("start", "stop", "clear"):
             self._assert_writable(f"devtools:{action}")
+        if max_body is not None and not (0 <= max_body <= 50000):
+            raise SafariValidationError("max_body must be between 0 and 50000.")
+        payload: dict[str, Any] = {
+            "action": action,
+            "level": level,
+            "urlFilter": url_filter,
+            "limit": limit,
+        }
+        if max_body is not None:
+            payload["maxBodyChars"] = max_body
         data, meta = await self.run_dom(
             "devtools",
-            {
-                "action": action,
-                "level": level,
-                "urlFilter": url_filter,
-                "limit": limit,
-            },
+            payload,
             window_id=window_id,
             tab_index=tab_index,
         )
@@ -1362,6 +1547,7 @@ class SafariClient:
         url_contains: str | None = None,
         url_changed: bool = False,
         js_condition: str | None = None,
+        min_text: int | None = None,
         load: bool = False,
         timeout_seconds: float = 10.0,
         poll_interval_seconds: float = 0.25,
@@ -1369,6 +1555,8 @@ class SafariClient:
         tab_index: int | None = None,
         ignore_transient_errors: bool = False,
     ) -> dict[str, Any]:
+        if min_text is not None and min_text < 1:
+            raise SafariValidationError("min_text must be at least 1.")
         if not any(
             (
                 text,
@@ -1378,12 +1566,13 @@ class SafariClient:
                 url_contains,
                 url_changed,
                 js_condition,
+                min_text,
                 load,
             )
         ):
             raise SafariValidationError(
                 "Specify at least one condition: text, text_gone, selector, selector_gone, "
-                "url_contains, url_changed=True, js_condition, or load=True."
+                "url_contains, url_changed=True, js_condition, min_text, or load=True."
             )
         if js_condition and not is_eval_js_allowed():
             raise SafariPermissionError("js_condition is disabled by SAFARI_ALLOW_EVAL_JS=false.")
@@ -1409,6 +1598,7 @@ class SafariClient:
                         "selectorGone": selector_gone,
                         "urlContains": url_contains,
                         "urlNotEqual": initial_url,
+                        "minText": min_text,
                         "load": load,
                     },
                     window_id=window_id,
@@ -1461,7 +1651,8 @@ class SafariClient:
     ) -> dict[str, Any]:
         raw: Any = None
         meta: dict[str, Any] = {}
-        for as_expr in (True, False):
+        order = (False, True) if _looks_like_js_statements(stripped) else (True, False)
+        for as_expr in order:
             wrapped = wrap_eval_js(stripped, as_expression=as_expr)
             meta = await self._runner(
                 {
@@ -1595,12 +1786,12 @@ class SafariClient:
             )
 
         job_id = uuid.uuid4().hex
+        order = (False, True) if _looks_like_js_statements(stripped) else (True, False)
         return await self._run_async_js_job(
             window_id=tab_info["window_id"],
             tab_index=tab_info["tab_index"],
             start_scripts=[
-                wrap_eval_js_async(stripped, job_id, as_expression=True),
-                wrap_eval_js_async(stripped, job_id, as_expression=False),
+                wrap_eval_js_async(stripped, job_id, as_expression=as_expr) for as_expr in order
             ],
             job_id=job_id,
             timeout_seconds=timeout_seconds,

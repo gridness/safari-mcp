@@ -66,14 +66,14 @@ All page commands accept `-w`/`--window` and `-t`/`--tab` (falling back to `SAFA
 
 | Command | Purpose |
 | :--- | :--- |
-| `safari status` | Check Safari state, Automation / Apple Events JS readiness, and active guardrails |
+| `safari status` | Check Safari state, Automation / Apple Events JS readiness, active guardrails, and installed skill sync |
 | `safari tabs [--query Q] [--domain D]` | List open Safari windows & tabs with optional filtering |
 | `safari open [URL] [--new-window] [--no-activate]` | Open a tab or window (`--no-activate` keeps it in the background without stealing focus) |
 | `safari focus [-w ID] [-t IDX] [--no-front]` | Switch active tab (`--no-front` unthrottles a background tab without raising its window or Safari) |
 | `safari close` / `safari close-tabs [--dry-run]` | Close one tab or preview/batch-close tabs by `--query`, `--domain`, or `-w` |
 | `safari window [get\|set] [--preset mobile\|tablet\|desktop]` | Inspect or resize/reposition a Safari window |
 | `safari nav [URL] [--back\|--forward\|--reload]` | Navigate or trigger history/reload (waits for load by default) |
-| `safari wait [--has-text S] [--selector CSS] [--js EXPR] [--load]` | Poll until text, selector, URL, JS predicate, or load condition holds |
+| `safari wait [--has-text S] [--selector CSS] [--min-text N] [--js EXPR] [--load]` | Poll until text, selector, URL, JS predicate, min body text length, or load holds |
 | `safari snap [-i] [--selector CSS] [--viewport] [--markdown\|--reader]` | Structured JSON snapshot (or compact `[e1]`/`[e2]` + Markdown with `--text`) |
 | `safari get [REF] [--selector CSS] [--html] [--table] [-r]` | Inspect element text, attributes, bounds, `outerHTML`, or extract `<table>` to JSON/CSV |
 | `safari click [REF] [--double] [--button left\|right\|middle]` | Scroll to and click an element (supports `--mod meta\|ctrl\|alt\|shift`) |
@@ -83,7 +83,7 @@ All page commands accept `-w`/`--window` and `-t`/`--tab` (falling back to `SAFA
 | `safari upload PATH... [--ref REF] [--dropzone]` | Upload local file(s) via `DataTransfer` without opening an OS file picker |
 | `safari shot [OUT] [--target viewport\|element\|full_page] [--annotate]` | Capture screenshot to file (returns `{path, width, height, bytes}`) or `--stdout` |
 | `safari eval [CODE \| - \| --file PATH] [--await] [-r]` | Run sync or async/Promise JS (CSP-safe; `-r` prints bare result for `jq`) |
-| `safari devtools start\|stop\|console\|network\|clear` | Capture `console.*`, uncaught errors, `fetch`/`XHR`, and `Performance` timings |
+| `safari devtools start [--max-body N] [--url-filter S] \| stop \| console \| network \| clear` | Capture `console.*`, uncaught errors, `fetch`/`XHR` (configurable body cap & URL filter), and `Performance` timings |
 | `safari storage list\|get\|set\|remove\|clear local\|session\|cookie` | Inspect or edit `localStorage`, `sessionStorage`, and non-HttpOnly cookies |
 | `safari dialog install\|history\|clear\|restore` | Stub `alert`/`confirm`/`prompt` so native Safari sheets don't hang JS |
 | `safari download PATH [--url URL] [--source url\|page_markdown\|...]` | Fetch auth-gated URL with Safari cookies or export current page to disk |
@@ -126,9 +126,10 @@ All page commands accept `-w`/`--window` and `-t`/`--tab` (falling back to `SAFA
 
 ```bash
 just sync
-just check   # ruff lint + pytest
-just fmt     # format with ruff
-just build   # build wheel & sdist
+just install-hooks  # enable .githooks/pre-commit
+just check          # JS syntax, ruff lint/format, ty typecheck, pytest
+just fmt            # format with ruff
+just build          # build wheel & sdist
 ```
 
 ## License

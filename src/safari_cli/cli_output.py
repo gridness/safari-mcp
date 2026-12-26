@@ -208,6 +208,24 @@ def render_status_text(data: dict[str, Any]) -> str:
         f"eval_js={bool(pol.get('allow_eval_js', True))}",
     ]
     lines.append("Policy: " + ", ".join(flags))
+    skills = data.get("skills") or []
+    if skills:
+        skill_parts: list[str] = []
+        has_outdated = False
+        for row in skills:
+            state = str(row.get("state", "unknown"))
+            target = str(row.get("target", ""))
+            if state == "outdated":
+                has_outdated = True
+                inst = row.get("installed_version") or "?"
+                bund = row.get("bundled_version") or "?"
+                skill_parts.append(f"{target}=outdated ({inst}->{bund})")
+            else:
+                skill_parts.append(f"{target}={state}")
+        skill_line = "Skill: " + ", ".join(skill_parts)
+        if has_outdated:
+            skill_line += " (run `safari skill install`)"
+        lines.append(skill_line)
     return "\n".join(lines)
 
 

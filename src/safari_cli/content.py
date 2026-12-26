@@ -40,9 +40,9 @@ def html_to_markdown(
         for node in soup.find_all(tag_name):
             node.decompose()
 
-    for hidden in soup.find_all(attrs={"hidden": True}):
+    for hidden in soup.find_all(True, attrs={"hidden": True}):
         hidden.decompose()
-    for aria_hidden in soup.find_all(attrs={"aria-hidden": "true"}):
+    for aria_hidden in soup.find_all(True, attrs={"aria-hidden": "true"}):
         aria_hidden.decompose()
 
     root: Tag | BeautifulSoup = soup
@@ -51,7 +51,7 @@ def html_to_markdown(
         if articles:
             root = max(articles, key=lambda a: len(a.get_text(" ", strip=True)))
         else:
-            main = soup.find("main") or soup.find(attrs={"role": "main"})
+            main = soup.find("main") or soup.find(True, attrs={"role": "main"})
             if main is not None:
                 root = main
             elif soup.body is not None:
@@ -92,8 +92,9 @@ def _extract_tr_cells(tr: Tag) -> list[tuple[str, bool]]:
     for child in tr.find_all(["th", "td"], recursive=False):
         text = _clean_cell_text(child)
         is_header = child.name == "th"
+        raw_colspan = child.get("colspan")
         try:
-            colspan = int(child.get("colspan") or 1)
+            colspan = int(raw_colspan) if isinstance(raw_colspan, str) else 1
         except (TypeError, ValueError):
             colspan = 1
         colspan = max(1, min(colspan, 50))

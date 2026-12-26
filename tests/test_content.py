@@ -29,6 +29,12 @@ def _make_png(width: int, height: int, color: tuple[int, int, int, int]) -> byte
     return buf.getvalue()
 
 
+def _rgb(img: PILImage.Image, xy: tuple[int, int]) -> tuple[int, int, int]:
+    px = img.getpixel(xy)
+    assert isinstance(px, tuple) and len(px) >= 3
+    return (int(px[0]), int(px[1]), int(px[2]))
+
+
 def test_html_to_markdown_and_reader_mode() -> None:
     html = """
     <html><body>
@@ -129,7 +135,7 @@ def test_crop_window_image_viewport_and_element() -> None:
     vp_bytes = crop_window_image(raw, win_bounds=win_bounds, viewport=viewport)
     with PILImage.open(io.BytesIO(vp_bytes)) as vp_img:
         assert vp_img.size == (1600, 1400)
-        assert vp_img.getpixel((0, 0))[:3] == (0, 200, 0)
+        assert _rgb(vp_img, (0, 0)) == (0, 200, 0)
 
     el_bytes = crop_window_image(
         raw,
@@ -139,7 +145,7 @@ def test_crop_window_image_viewport_and_element() -> None:
     )
     with PILImage.open(io.BytesIO(el_bytes)) as el_img:
         assert el_img.size == (200, 120)
-        assert el_img.getpixel((10, 10))[:3] == (255, 0, 0)
+        assert _rgb(el_img, (10, 10)) == (255, 0, 0)
 
 
 def test_stitch_vertical_images_trims_partial_last_slice() -> None:
@@ -151,9 +157,9 @@ def test_stitch_vertical_images_trims_partial_last_slice() -> None:
     stitched = stitch_vertical_images([(s1, 400.0, 400.0), (s2, 400.0, 400.0), (s3, 200.0, 400.0)])
     with PILImage.open(io.BytesIO(stitched)) as out:
         assert out.size == (400, 2000)
-        assert out.getpixel((10, 10))[:3] == (255, 0, 0)
-        assert out.getpixel((10, 900))[:3] == (0, 255, 0)
-        assert out.getpixel((10, 1900))[:3] == (0, 0, 255)
+        assert _rgb(out, (10, 10)) == (255, 0, 0)
+        assert _rgb(out, (10, 900)) == (0, 255, 0)
+        assert _rgb(out, (10, 1900)) == (0, 0, 255)
 
 
 def test_resize_image_keeps_small_images() -> None:

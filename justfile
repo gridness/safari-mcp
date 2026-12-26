@@ -5,27 +5,43 @@ default:
 
 # Sync dependencies with uv
 sync:
-    uv sync
+    uv sync --dev
 
 # Run the Safari CLI
 run *args:
     uv run safari {{args}}
 
-# Run unit tests
-test *args:
-    uv run pytest {{args}}
+# Check JavaScript syntax with Node
+check-js:
+    node --check src/safari_cli/bridge.js
+    node --check src/safari_cli/dom.js
+    node --check tests/bridge_harness.js
+    node --check tests/dom_harness.js
 
-# Run ruff lint checks
+# Run ruff lint and format checks
 lint:
     uv run ruff check .
+    uv run ruff format --check .
+
+# Run static type checks with ty
+typecheck:
+    uv run ty check
 
 # Format code with ruff
 fmt:
     uv run ruff format .
 
-# Run lint and tests
-check: lint test
+# Run unit tests
+test *args:
+    uv run pytest {{args}}
+
+# Run all checks (JS syntax, lint, format, typecheck, tests)
+check: check-js lint typecheck test
 
 # Build sdist and wheel
 build:
     uv build
+
+# Enable repository git hooks
+install-hooks:
+    git config core.hooksPath .githooks

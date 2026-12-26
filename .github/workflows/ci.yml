@@ -30,6 +30,8 @@ jobs:
         run: |
           node --check src/safari_cli/bridge.js
           node --check src/safari_cli/dom.js
+          node --check tests/bridge_harness.js
+          node --check tests/dom_harness.js
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -38,13 +40,20 @@ jobs:
           python-version: "3.15"
 
       - name: Sync dependencies
-        run: uv sync --dev
+        run: uv sync --dev --locked
 
-      - name: Lint
-        run: uv run ruff check .
+      - name: Lint and format
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Typecheck
+        run: uv run ty check
 
       - name: Test
         run: uv run pytest
 
-      - name: Build package
-        run: uv build
+      - name: Build and verify package
+        run: |
+          uv build
+          uvx --from 'twine>=7' twine check --strict dist/*

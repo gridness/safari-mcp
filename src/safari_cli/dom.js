@@ -6,7 +6,7 @@
 // https://github.com/gridness/kplnc/blob/main/LICENSE.
 
 (() => {
-  const ENGINE_VERSION = 2;
+  const ENGINE_VERSION = 3;
   if (window.__safariCli && window.__safariCli.version === ENGINE_VERSION) {
     return;
   }
@@ -1585,6 +1585,12 @@
     if (args.load && readyState !== "complete") {
       return { ready: false, readyState, url: href, title: document.title };
     }
+    if (args.minText !== undefined && args.minText !== null && Number(args.minText) > 0) {
+      const trimmedLen = ((document.body && document.body.innerText) || "").trim().length;
+      if (trimmedLen < Number(args.minText)) {
+        return { ready: false, readyState, url: href, title: document.title };
+      }
+    }
     if (args.urlContains) {
       if (!href.toLowerCase().includes(String(args.urlContains).toLowerCase())) {
         return { ready: false, readyState, url: href, title: document.title };
@@ -1677,10 +1683,27 @@
     }
   }
 
-  function startDebugCapture() {
+  function startDebugCapture(args) {
     const dbg = getDebugStore();
+    const opts = args || {};
+    if (opts.maxBodyChars !== undefined && opts.maxBodyChars !== null) {
+      dbg.maxBodyChars = Math.max(0, Math.min(Number(opts.maxBodyChars), 50000));
+    } else if (dbg.maxBodyChars === undefined) {
+      dbg.maxBodyChars = 4000;
+    }
+    if (opts.urlFilter !== undefined) {
+      dbg.urlFilter = opts.urlFilter ? String(opts.urlFilter).toLowerCase() : "";
+    } else if (dbg.urlFilter === undefined) {
+      dbg.urlFilter = "";
+    }
+
     if (dbg.active) {
-      return { capturing: true, alreadyActive: true };
+      return {
+        capturing: true,
+        alreadyActive: true,
+        maxBodyChars: dbg.maxBodyChars,
+        urlFilter: dbg.urlFilter || null,
+      };
     }
 
     const levels = ["log", "info", "warn", "error", "debug"];
@@ -1731,6 +1754,10 @@
       window.fetch = function (input, init) {
         const started = Date.now();
         const url = typeof input === "string" ? input : (input && input.url) || String(input);
+        const activeFilter = dbg.urlFilter || "";
+        if (activeFilter && !String(url || "").toLowerCase().includes(activeFilter)) {
+          return dbg.origFetch.apply(this, arguments);
+        }
         const method =
           (init && init.method) || (input && typeof input === "object" && input.method) || "GET";
         const entry = {
@@ -1751,13 +1778,18 @@
             entry.ok = resp.ok;
             entry.durationMs = Date.now() - started;
             try {
+              const cap = dbg.maxBodyChars ?? 4000;
               const ct = (resp.headers && resp.headers.get("content-type")) || "";
-              if (/json|text|xml|javascript|html/i.test(ct) && typeof resp.clone === "function") {
+              if (
+                cap > 0 &&
+                /json|text|xml|javascript|html/i.test(ct) &&
+                typeof resp.clone === "function"
+              ) {
                 resp
                   .clone()
                   .text()
                   .then((txt) => {
-                    entry.responseSnippet = cleanText(txt, 1500);
+                    entry.responseSnippet = cleanText(txt, cap);
                   })
                   .catch(() => {});
               }
@@ -1788,6 +1820,10 @@
       };
       proto.send = function () {
         const meta = this.__safariCliReq || { method: "GET", url: "" };
+        const activeFilter = dbg.urlFilter || "";
+        if (activeFilter && !String(meta.url || "").toLowerCase().includes(activeFilter)) {
+          return dbg.origXhrSend.apply(this, arguments);
+        }
         const started = Date.now();
         const entry = {
           kind: "xhr",
@@ -1806,8 +1842,9 @@
           entry.ok = this.status >= 200 && this.status < 400;
           entry.durationMs = Date.now() - started;
           try {
-            if (!this.responseType || this.responseType === "text") {
-              entry.responseSnippet = cleanText(this.responseText || "", 1500);
+            const cap = dbg.maxBodyChars ?? 4000;
+            if (cap > 0 && (!this.responseType || this.responseType === "text")) {
+              entry.responseSnippet = cleanText(this.responseText || "", cap);
             }
           } catch (_) {
             // ignore
@@ -1818,7 +1855,12 @@
     }
 
     dbg.active = true;
-    return { capturing: true, alreadyActive: false };
+    return {
+      capturing: true,
+      alreadyActive: false,
+      maxBodyChars: dbg.maxBodyChars,
+      urlFilter: dbg.urlFilter || null,
+    };
   }
 
   function stopDebugCapture() {
@@ -1861,7 +1903,7 @@
     const dbg = getDebugStore();
     const limit = Math.max(1, Math.min(Number(args.limit || 100), 500));
 
-    if (action === "start") return startDebugCapture();
+    if (action === "start") return startDebugCapture(args || {});
     if (action === "stop") return stopDebugCapture();
     if (action === "clear") {
       dbg.consoleLogs = [];

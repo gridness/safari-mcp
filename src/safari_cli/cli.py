@@ -460,6 +460,13 @@ def cmd_wait(
         str | None,
         typer.Option("--js", help="Wait until this synchronous JS expression returns truthy."),
     ] = None,
+    min_text: Annotated[
+        int | None,
+        typer.Option(
+            "--min-text",
+            help="Wait until trimmed document.body.innerText has at least N chars (SPA hydration).",
+        ),
+    ] = None,
     load: Annotated[
         bool,
         typer.Option("--load", help="Wait until document.readyState == 'complete'."),
@@ -473,7 +480,7 @@ def cmd_wait(
     text: TextOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
-    """Wait for text, CSS selector, URL change, JS predicate, or page load completion."""
+    """Wait for text, CSS selector, URL change, JS predicate, min text length, or page load."""
     wid, tidx = _resolve_target(window_id, tab_index)
     _run_safari(
         lambda c: c.wait(
@@ -484,6 +491,7 @@ def cmd_wait(
             url_contains=url_contains,
             url_changed=url_changed,
             js_condition=js,
+            min_text=min_text,
             load=load,
             timeout_seconds=timeout,
             window_id=wid,
@@ -1318,6 +1326,20 @@ def cmd_upload(
 
 @devtools_app.command("start")
 def cmd_devtools_start(
+    max_body: Annotated[
+        int,
+        typer.Option(
+            "--max-body",
+            help="Max chars to capture per fetch/XHR response body (0..50000).",
+        ),
+    ] = 4000,
+    url_filter: Annotated[
+        str | None,
+        typer.Option(
+            "--url-filter",
+            help="Only record fetch/XHR requests whose URL contains this substring.",
+        ),
+    ] = None,
     window_id: WindowOpt = None,
     tab_index: TabOpt = None,
     text: TextOpt = False,
@@ -1326,7 +1348,13 @@ def cmd_devtools_start(
     """Start capturing in-page console.*, uncaught errors, fetch, and XHR."""
     wid, tidx = _resolve_target(window_id, tab_index)
     _run_safari(
-        lambda c: c.devtools("start", window_id=wid, tab_index=tidx),
+        lambda c: c.devtools(
+            "start",
+            max_body=max_body,
+            url_filter=url_filter,
+            window_id=wid,
+            tab_index=tidx,
+        ),
         text=text,
         pretty=pretty,
     )
