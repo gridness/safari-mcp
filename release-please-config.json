@@ -16,10 +16,11 @@
   ],
   "packages": {
     ".": {
-      "package-name": "safari-mcp",
+      "package-name": "safari-cli",
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
-        { "type": "generic", "path": "src/safari_mcp/__init__.py" }
+        { "type": "generic", "path": "src/safari_cli/__init__.py" },
+        { "type": "generic", "path": "src/safari_cli/skills/safari/SKILL.md" }
       ]
     }
   }

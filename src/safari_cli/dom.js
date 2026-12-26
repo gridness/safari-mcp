@@ -7,12 +7,12 @@
 
 (() => {
   const ENGINE_VERSION = 2;
-  if (window.__safariMcp && window.__safariMcp.version === ENGINE_VERSION) {
+  if (window.__safariCli && window.__safariCli.version === ENGINE_VERSION) {
     return;
   }
 
-  const state = window.__safariMcpState || { refs: Object.create(null) };
-  window.__safariMcpState = state;
+  const state = window.__safariCliState || { refs: Object.create(null) };
+  window.__safariCliState = state;
 
   const INTERACTIVE_ROLES = new Set([
     "button",
@@ -89,7 +89,7 @@
     PageDown: { key: "PageDown", code: "PageDown", keyCode: 34 },
   };
 
-  const SOM_OVERLAY_ID = "__safari_mcp_som_overlay";
+  const SOM_OVERLAY_ID = "__safari_cli_som_overlay";
 
   function cleanText(str, maxLen) {
     const collapsed = String(str || "").replace(/\s+/g, " ").trim();
@@ -1635,8 +1635,8 @@
 
   // ---- DevTools-lite: console + network capture ----
   function getDebugStore() {
-    if (!window.__safariMcpDebug) {
-      window.__safariMcpDebug = {
+    if (!window.__safariCliDebug) {
+      window.__safariCliDebug = {
         active: false,
         consoleLogs: [],
         networkLogs: [],
@@ -1648,7 +1648,7 @@
         onRejection: null,
       };
     }
-    return window.__safariMcpDebug;
+    return window.__safariCliDebug;
   }
 
   function formatConsoleArgs(argList) {
@@ -1780,14 +1780,14 @@
       dbg.origXhrOpen = proto.open;
       dbg.origXhrSend = proto.send;
       proto.open = function (method, url) {
-        this.__safariMcpReq = {
+        this.__safariCliReq = {
           method: String(method || "GET").toUpperCase(),
           url: cleanText(String(url || ""), 500),
         };
         return dbg.origXhrOpen.apply(this, arguments);
       };
       proto.send = function () {
-        const meta = this.__safariMcpReq || { method: "GET", url: "" };
+        const meta = this.__safariCliReq || { method: "GET", url: "" };
         const started = Date.now();
         const entry = {
           kind: "xhr",
@@ -2032,8 +2032,8 @@
 
   // ---- JS Dialog stubbing (alert / confirm / prompt) ----
   function getDialogStore() {
-    if (!window.__safariMcpDialog) {
-      window.__safariMcpDialog = {
+    if (!window.__safariCliDialog) {
+      window.__safariCliDialog = {
         installed: false,
         mode: "accept",
         promptText: "",
@@ -2044,7 +2044,7 @@
         origPrompt: null,
       };
     }
-    return window.__safariMcpDialog;
+    return window.__safariCliDialog;
   }
 
   function restoreDialogs() {
@@ -2131,7 +2131,7 @@
     throw new Error(`Unsupported dialog action: ${action}`);
   }
 
-  window.__safariMcp = {
+  window.__safariCli = {
     version: ENGINE_VERSION,
     dispatch(command, args) {
       try {

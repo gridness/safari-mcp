@@ -7,9 +7,9 @@ default:
 sync:
     uv sync
 
-# Run the MCP server over stdio
-run:
-    uv run safari-mcp
+# Run the Safari CLI
+run *args:
+    uv run safari {{args}}
 
 # Run unit tests
 test *args:

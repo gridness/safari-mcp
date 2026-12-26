@@ -239,7 +239,7 @@ const doc = {
       .join("; ");
   },
   getElementById(id) {
-    if (id === "__safari_mcp_som_overlay") {
+    if (id === "__safari_cli_som_overlay") {
       return body.children.find((c) => c.id === id) || null;
     }
     return elementsById[id] || null;
@@ -384,7 +384,7 @@ const ctx = vm.createContext({
 });
 
 vm.runInContext(domJs, ctx);
-const dispatch = (cmd, args) => JSON.parse(win.__safariMcp.dispatch(cmd, args));
+const dispatch = (cmd, args) => JSON.parse(win.__safariCli.dispatch(cmd, args));
 
 // 1. Snapshot: broader PII masking + viewportOnly + query
 const fullSnap = dispatch("snapshot", {});
@@ -465,9 +465,9 @@ assert.strictEqual(w2.data.ready, false);
 const annShow = dispatch("annotate_show", { refresh: true });
 assert.strictEqual(annShow.ok, true);
 assert.ok(annShow.data.annotated > 0);
-assert.ok(doc.getElementById("__safari_mcp_som_overlay"));
+assert.ok(doc.getElementById("__safari_cli_som_overlay"));
 dispatch("annotate_clear", {});
-assert.strictEqual(doc.getElementById("__safari_mcp_som_overlay"), null);
+assert.strictEqual(doc.getElementById("__safari_cli_som_overlay"), null);
 
 // 11. DevTools console + network (retroactive + hooked)
 const netBefore = dispatch("devtools", { action: "network", urlFilter: "/api/" });

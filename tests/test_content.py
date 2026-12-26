@@ -13,7 +13,7 @@ import io
 
 from PIL import Image as PILImage
 
-from safari_mcp.content import (
+from safari_cli.content import (
     crop_window_image,
     extract_table,
     html_to_markdown,

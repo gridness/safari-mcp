@@ -65,7 +65,7 @@ ObjC.import("Foundation");
     if (!safari.running()) {
       throw makeError(
         "SAFARI_NOT_RUNNING",
-        "Safari is not running. Open Safari or call open_tab first."
+        "Safari is not running. Open Safari or run `safari open` first."
       );
     }
   }
@@ -75,7 +75,7 @@ ObjC.import("Foundation");
     if (windows.length === 0) {
       throw makeError(
         "NO_WINDOWS",
-        "Safari has no open browser windows. Call open_tab to open one."
+        "Safari has no open browser windows. Run `safari open` to open one."
       );
     }
     if (windowId !== undefined && windowId !== null) {
@@ -83,7 +83,7 @@ ObjC.import("Foundation");
       if (!found) {
         throw makeError(
           "WINDOW_NOT_FOUND",
-          `Safari window ${windowId} not found. Call tabs to inspect open windows.`
+          `Safari window ${windowId} not found. Run \`safari tabs\` to inspect open windows.`
         );
       }
       return found;

@@ -13,7 +13,7 @@ import os
 import plistlib
 from pathlib import Path
 
-from safari_mcp.policy import (
+from safari_cli.policy import (
     ALLOW_EVAL_JS_ENV,
     ALLOWED_DOMAINS_ENV,
     BLOCKED_DOMAINS_ENV,

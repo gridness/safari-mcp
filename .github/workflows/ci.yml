@@ -28,8 +28,8 @@ jobs:
 
       - name: Check JS syntax
         run: |
-          node --check src/safari_mcp/bridge.js
-          node --check src/safari_mcp/dom.js
+          node --check src/safari_cli/bridge.js
+          node --check src/safari_cli/dom.js
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5

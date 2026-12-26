@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-DOM_JS_PATH = ROOT / "src" / "safari_mcp" / "dom.js"
+DOM_JS_PATH = ROOT / "src" / "safari_cli" / "dom.js"
 HARNESS_JS_PATH = ROOT / "tests" / "dom_harness.js"
 
 

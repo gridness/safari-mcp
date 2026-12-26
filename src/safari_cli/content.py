@@ -12,11 +12,10 @@ from __future__ import annotations
 import csv
 import io
 import re
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from bs4 import BeautifulSoup, Tag
-from markdownify import markdownify as _markdownify
-from PIL import Image as PILImage
+if TYPE_CHECKING:
+    from bs4 import BeautifulSoup, Tag
 
 _NOISE_TAGS = ("script", "style", "noscript", "template", "svg", "iframe", "head", "meta", "link")
 _READER_BOILERPLATE_TAGS = ("nav", "footer", "aside")
@@ -31,6 +30,9 @@ def html_to_markdown(
     """Convert HTML into clean Markdown, optionally focusing on main article content."""
     if max_chars <= 0 or not html or not html.strip():
         return "", False
+
+    from bs4 import BeautifulSoup
+    from markdownify import markdownify as _markdownify
 
     soup = BeautifulSoup(html, "html.parser")
 
@@ -118,6 +120,8 @@ def extract_table(
     max_rows: int = 500,
 ) -> dict[str, Any]:
     """Parse the first HTML <table> into structured JSON rows or CSV."""
+    from bs4 import BeautifulSoup, Tag
+
     soup = BeautifulSoup(html or "", "html.parser")
     table = soup.find("table")
     if table is None:
@@ -208,6 +212,8 @@ def crop_window_image(
     element_rect: dict[str, Any] | None = None,
 ) -> bytes:
     """Crop a full Safari window PNG to the web viewport or a specific element rect."""
+    from PIL import Image as PILImage
+
     with PILImage.open(io.BytesIO(png_bytes)) as img:
         win_w = max(1.0, float(win_bounds.get("width") or img.width))
         win_h = max(1.0, float(win_bounds.get("height") or img.height))
@@ -255,7 +261,9 @@ def stitch_vertical_images(slices: list[tuple[bytes, float, float]]) -> bytes:
     if not slices:
         raise ValueError("Cannot stitch an empty list of image slices.")
 
-    prepared: list[PILImage.Image] = []
+    from PIL import Image as PILImage
+
+    prepared: list[Any] = []
     try:
         for idx, (raw_bytes, delta_y, viewport_h) in enumerate(slices):
             img = PILImage.open(io.BytesIO(raw_bytes))
@@ -292,6 +300,8 @@ def resize_image(
     quality: int,
 ) -> bytes:
     """Resize PNG bytes to max_width and encode as JPEG or PNG."""
+    from PIL import Image as PILImage
+
     with PILImage.open(io.BytesIO(png_bytes)) as img:
         if img.width > max_width:
             ratio = max_width / img.width
@@ -311,3 +321,11 @@ def resize_image(
         else:
             img.save(buf, format="PNG", optimize=True)
         return buf.getvalue()
+
+
+def image_dimensions(image_bytes: bytes) -> tuple[int, int]:
+    """Return (width, height) in pixels for encoded PNG/JPEG bytes."""
+    from PIL import Image as PILImage
+
+    with PILImage.open(io.BytesIO(image_bytes)) as img:
+        return int(img.width), int(img.height)

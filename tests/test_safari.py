@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from PIL import Image as PILImage
 
-from safari_mcp.policy import (
+from safari_cli.policy import (
     ALLOW_EVAL_JS_ENV,
     ALLOWED_DOMAINS_ENV,
     BLOCKED_DOMAINS_ENV,
@@ -29,7 +29,7 @@ from safari_mcp.policy import (
     RESPECT_SCREEN_TIME_ENV,
     SCREEN_TIME_PLIST_ENV,
 )
-from safari_mcp.safari import (
+from safari_cli.safari import (
     BlockedDomainError,
     ReadOnlyModeError,
     SafariClient,
@@ -162,7 +162,7 @@ async def test_list_tabs_filtering_and_redaction(monkeypatch: pytest.MonkeyPatch
                             "tab_index": 3,
                             "active": False,
                             "title": "GitHub PR",
-                            "url": "https://github.com/gridness/safari-mcp",
+                            "url": "https://github.com/gridness/safari-cli",
                         },
                     ],
                 }
@@ -210,18 +210,18 @@ async def test_blocked_and_allowlisted_domains(monkeypatch: pytest.MonkeyPatch) 
 
     client = SafariClient(runner=runner)
 
-    with pytest.raises(BlockedDomainError, match="SAFARI_MCP_BLOCKED_DOMAINS"):
+    with pytest.raises(BlockedDomainError, match="SAFARI_BLOCKED_DOMAINS"):
         await client.open_tab("https://secret.bank/login")
     assert calls == []
 
-    with pytest.raises(BlockedDomainError, match="SAFARI_MCP_BLOCKED_DOMAINS"):
+    with pytest.raises(BlockedDomainError, match="SAFARI_BLOCKED_DOMAINS"):
         await client.snapshot()
     assert calls == ["get_tab_info"]
 
     # Allowlist mode
     monkeypatch.delenv(BLOCKED_DOMAINS_ENV)
     monkeypatch.setenv(ALLOWED_DOMAINS_ENV, "docs.python.org")
-    with pytest.raises(BlockedDomainError, match="SAFARI_MCP_ALLOWED_DOMAINS"):
+    with pytest.raises(BlockedDomainError, match="SAFARI_ALLOWED_DOMAINS"):
         await client.open_tab("https://example.com/")
 
 
@@ -545,7 +545,7 @@ async def test_eval_js_sync_and_async_promise() -> None:
         if payload["action"] == "run_js":
             code = payload["code"]
             attempts.append(code)
-            if "__safariMcpJobs" in code and "started: true" in code:
+            if "__safariCliJobs" in code and "started: true" in code:
                 return {
                     "window_id": 7,
                     "tab_index": 2,
@@ -553,7 +553,7 @@ async def test_eval_js_sync_and_async_promise() -> None:
                     "url": "https://example.com",
                     "result": json.dumps({"ok": True, "started": True, "jobId": "x"}),
                 }
-            if "__safariMcpJobs" in code and "pending: true" in code:
+            if "__safariCliJobs" in code and "pending: true" in code:
                 # Poll #1 pending, poll #2 resolved
                 poll_idx = sum(1 for a in attempts if "pending: true" in a)
                 if poll_idx == 1:
@@ -603,9 +603,9 @@ async def test_eval_js_sync_and_async_promise() -> None:
 async def test_eval_js_disabled_by_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(ALLOW_EVAL_JS_ENV, "false")
     client = SafariClient(runner=lambda *_: pytest.fail("Should not call bridge"))  # type: ignore[arg-type]
-    with pytest.raises(SafariError, match="SAFARI_MCP_ALLOW_EVAL_JS=false"):
+    with pytest.raises(SafariError, match="SAFARI_ALLOW_EVAL_JS=false"):
         await client.eval_js("document.title")
-    with pytest.raises(SafariError, match="SAFARI_MCP_ALLOW_EVAL_JS=false"):
+    with pytest.raises(SafariError, match="SAFARI_ALLOW_EVAL_JS=false"):
         await client.wait(js_condition="window.ready === true")
 
 

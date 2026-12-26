@@ -76,12 +76,12 @@ jobs:
           import os
           import tomllib
           from pathlib import Path
-          import safari_mcp
+          import safari_cli
 
           expected = os.environ["EXPECTED"]
           pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
           pkg_ver = pyproject["project"]["version"]
-          mod_ver = safari_mcp.__version__
+          mod_ver = safari_cli.__version__
           if pkg_ver != expected or mod_ver != expected:
               raise SystemExit(
                   f"Version mismatch: pyproject={pkg_ver}, __version__={mod_ver}, expected={expected}"
@@ -91,8 +91,8 @@ jobs:
 
       - name: Lint and test
         run: |
-          node --check src/safari_mcp/bridge.js
-          node --check src/safari_mcp/dom.js
+          node --check src/safari_cli/bridge.js
+          node --check src/safari_cli/dom.js
           uv run ruff check .
           uv run pytest
 
@@ -112,6 +112,6 @@ jobs:
             gh release upload "${TAG}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --clobber
           else
             gh release create "${TAG}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt \
-              --title "safari-mcp ${TAG}" \
+              --title "safari-cli ${TAG}" \
               --generate-notes
           fi

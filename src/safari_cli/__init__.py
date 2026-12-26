@@ -5,6 +5,6 @@
 # distributed with this file, You can obtain one at
 # https://github.com/gridness/kplnc/blob/main/LICENSE.
 
-"""MCP server for controlling live macOS Safari via JXA and FastMCP."""
+"""AI-first CLI for controlling live macOS Safari via JXA and Typer."""
 
 __version__ = "0.1.2"  # x-release-please-version

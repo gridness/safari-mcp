@@ -23,14 +23,16 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Literal
 
-from safari_mcp.content import (
+from safari_cli import __version__
+from safari_cli.content import (
     crop_window_image,
     extract_table,
     html_to_markdown,
+    image_dimensions,
     resize_image,
     stitch_vertical_images,
 )
-from safari_mcp.policy import (
+from safari_cli.policy import (
     BlockRule,
     check_url_restriction,
     get_max_download_bytes,
@@ -38,6 +40,7 @@ from safari_mcp.policy import (
     is_eval_js_allowed,
     is_read_only,
     normalize_domain,
+    policy_summary,
     should_redact_blocked_tabs,
 )
 
@@ -58,16 +61,32 @@ class SafariError(RuntimeError):
     """Actionable error raised when controlling Safari fails."""
 
 
-class BlockedDomainError(SafariError):
+class SafariValidationError(SafariError):
+    """Raised when CLI/API arguments or inputs fail validation (exit 2)."""
+
+
+class SafariNotFoundError(SafariError):
+    """Raised when a Safari window, tab, DOM element, ref, or local file is missing (exit 3)."""
+
+
+class SafariPermissionError(SafariError):
+    """Raised when macOS permissions or security guardrails block an operation (exit 4)."""
+
+
+class BlockedDomainError(SafariPermissionError):
     """Raised when access to a URL is blocked by policy or macOS Screen Time."""
 
 
-class ReadOnlyModeError(SafariError):
-    """Raised when a mutating action is attempted while SAFARI_MCP_READ_ONLY is enabled."""
+class ReadOnlyModeError(SafariPermissionError):
+    """Raised when a mutating action is attempted while SAFARI_READ_ONLY is enabled."""
+
+
+class SafariTimeoutError(SafariError):
+    """Raised when a Safari JXA command, wait condition, or async JS job times out (exit 5)."""
 
 
 def _load_asset_text(filename: str) -> str:
-    return resources.files("safari_mcp").joinpath(filename).read_text(encoding="utf-8")
+    return resources.files("safari_cli").joinpath(filename).read_text(encoding="utf-8")
 
 
 def _bridge_script_path() -> Path:
@@ -96,14 +115,54 @@ def _translate_jxa_error(message: str, error_number: int | None = None) -> str:
     return message
 
 
+def _classify_jxa_error(
+    message: str,
+    error_number: int | None = None,
+    code: str | None = None,
+) -> SafariError:
+    translated = _translate_jxa_error(message, error_number)
+    if code in {"WINDOW_NOT_FOUND", "TAB_NOT_FOUND", "NO_WINDOWS", "SAFARI_NOT_RUNNING"}:
+        return SafariNotFoundError(translated)
+    lower = message.lower()
+    if (
+        "allow javascript from apple events" in lower
+        or ("javascript" in lower and ("developer" in lower or error_number in (-1728, 1728)))
+        or "not authorized to send apple events" in lower
+        or error_number == -1743
+        or "(-1743)" in message
+    ):
+        return SafariPermissionError(translated)
+    return SafariError(translated)
+
+
+def _classify_dom_error(message: str) -> SafariError:
+    lower = message.lower()
+    if any(
+        token in lower
+        for token in (
+            "not found",
+            "detached from the page",
+            "no element matched selector",
+            "no container matched snapshot selector",
+        )
+    ):
+        return SafariNotFoundError(message)
+    if lower.startswith(("provide ", "parameter ", "unsupported ", "this <select>")) or (
+        lower.startswith("element ")
+        and ("is not a <select>" in lower or "does not support" in lower)
+    ):
+        return SafariValidationError(message)
+    return SafariError(message)
+
+
 def normalize_navigation_url(raw_url: str) -> str:
     """Validate and normalize a navigation URL."""
     url = raw_url.strip()
     if not url:
-        raise SafariError("URL cannot be empty.")
+        raise SafariValidationError("URL cannot be empty.")
     lower = url.lower()
     if lower.startswith(("javascript:", "data:", "vbscript:")):
-        raise SafariError(f"Navigation to '{url.split(':', 1)[0]}:' URLs is not allowed.")
+        raise SafariValidationError(f"Navigation to '{url.split(':', 1)[0]}:' URLs is not allowed.")
     if "://" not in url and not lower.startswith("about:"):
         url = f"https://{url}"
     return url
@@ -141,7 +200,7 @@ def wrap_eval_js_async(code: str, job_id: str, *, as_expression: bool) -> str:
     return (
         "(() => {\n"
         "  const __jobs = (\n"
-        "    window.__safariMcpJobs = window.__safariMcpJobs || Object.create(null)\n"
+        "    window.__safariCliJobs = window.__safariCliJobs || Object.create(null)\n"
         "  );\n"
         f"  const __id = {id_json};\n"
         "  __jobs[__id] = { status: 'pending' };\n"
@@ -177,7 +236,7 @@ def wrap_poll_async_job(job_id: str) -> str:
     id_json = json.dumps(job_id)
     return (
         "(() => {\n"
-        "  const __jobs = window.__safariMcpJobs;\n"
+        "  const __jobs = window.__safariCliJobs;\n"
         f"  const __id = {id_json};\n"
         "  if (!__jobs || !Object.prototype.hasOwnProperty.call(__jobs, __id)) {\n"
         "    return JSON.stringify({\n"
@@ -245,15 +304,17 @@ def format_snapshot(
 ) -> str:
     """Format a DOM snapshot into compact, LLM-friendly text or Markdown."""
     scroll = snap.get("scroll") or {}
+    ready_state = snap.get("ready_state") or snap.get("readyState") or "unknown"
+    viewport_only = snap.get("viewport_only") or snap.get("viewportOnly")
     meta_parts = [
         f"window_id={window_id} tab_index={tab_index}",
-        f"ready={snap.get('readyState') or 'unknown'}",
+        f"ready={ready_state}",
         f"scroll={scroll.get('y', 0)}/{scroll.get('height', 0)}px "
         f"(viewport {scroll.get('viewportWidth', 0)}x{scroll.get('viewportHeight', 0)})",
     ]
     if snap.get("scope"):
         meta_parts.append(f"scope={snap['scope']}")
-    if snap.get("viewportOnly"):
+    if viewport_only:
         meta_parts.append("viewport_only=true")
     if snap.get("query"):
         meta_parts.append(f"query={json.dumps(snap['query'], ensure_ascii=False)}")
@@ -264,7 +325,7 @@ def format_snapshot(
         f"Tab: {' | '.join(meta_parts)}",
     ]
 
-    iframes = snap.get("crossOriginIframes") or []
+    iframes = snap.get("cross_origin_iframes") or snap.get("crossOriginIframes") or []
     if iframes:
         lines.append(
             f"Cross-origin iframes (inaccessible via JXA): {', '.join(iframes[:5])}"
@@ -272,9 +333,10 @@ def format_snapshot(
         )
 
     elements = snap.get("elements") or []
-    total_elements = snap.get("totalElements", len(elements))
+    total_elements = snap.get("total_elements", snap.get("totalElements", len(elements)))
+    truncated_elements = snap.get("truncated_elements") or snap.get("truncatedElements")
     header = f"\n## Interactive Elements ({len(elements)}"
-    if snap.get("truncatedElements"):
+    if truncated_elements:
         header += f" of {total_elements} shown"
     header += ")"
     lines.append(header)
@@ -315,7 +377,8 @@ def format_snapshot(
     text = snap.get("text") or ""
     if text:
         section = "Page Markdown" if content_format == "markdown" else "Page Text"
-        suffix = " (truncated)" if snap.get("textTruncated") else ""
+        text_truncated = snap.get("text_truncated") or snap.get("textTruncated")
+        suffix = " (truncated)" if text_truncated else ""
         lines.append(f"\n## {section}{suffix}")
         lines.append(text)
 
@@ -340,7 +403,7 @@ class SafariClient:
         timeout: float = 30.0,
     ) -> dict[str, Any]:
         if sys.platform != "darwin":
-            raise SafariError("safari-mcp requires macOS with Safari installed.")
+            raise SafariError("safari-cli requires macOS with Safari installed.")
 
         proc = await asyncio.create_subprocess_exec(
             "osascript",
@@ -360,18 +423,16 @@ class SafariClient:
         except TimeoutError as exc:
             proc.kill()
             await proc.wait()
-            raise SafariError(f"Safari JXA command timed out after {timeout:.0f}s.") from exc
+            raise SafariTimeoutError(f"Safari JXA command timed out after {timeout:.0f}s.") from exc
 
         out_text = stdout.decode("utf-8", errors="replace").strip()
         err_text = stderr.decode("utf-8", errors="replace").strip()
 
         if proc.returncode != 0 and not out_text:
-            raise SafariError(
-                _translate_jxa_error(err_text or f"osascript exited {proc.returncode}")
-            )
+            raise _classify_jxa_error(err_text or f"osascript exited {proc.returncode}")
 
         if not out_text:
-            raise SafariError(_translate_jxa_error(err_text or "Empty response from Safari JXA."))
+            raise _classify_jxa_error(err_text or "Empty response from Safari JXA.")
 
         try:
             response = json.loads(out_text)
@@ -379,19 +440,18 @@ class SafariClient:
             raise SafariError(f"Unexpected response from Safari bridge: {out_text[:200]}") from exc
 
         if not response.get("ok"):
-            raise SafariError(
-                _translate_jxa_error(
-                    str(response.get("error") or "Unknown Safari error"),
-                    response.get("errorNumber"),
-                )
+            raise _classify_jxa_error(
+                str(response.get("error") or "Unknown Safari error"),
+                response.get("errorNumber"),
+                response.get("code"),
             )
         return response["data"]
 
     async def _default_capture_window(self, window_id: int) -> bytes:
         if sys.platform != "darwin":
-            raise SafariError("safari-mcp screenshots require macOS.")
+            raise SafariError("safari-cli screenshots require macOS.")
 
-        with tempfile.TemporaryDirectory(prefix="safari-mcp-") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="safari-cli-") as tmpdir:
             png_path = Path(tmpdir) / "capture.png"
             proc = await asyncio.create_subprocess_exec(
                 "screencapture",
@@ -408,11 +468,11 @@ class SafariClient:
             except TimeoutError as exc:
                 proc.kill()
                 await proc.wait()
-                raise SafariError("screencapture timed out after 15s.") from exc
+                raise SafariTimeoutError("screencapture timed out after 15s.") from exc
 
             if proc.returncode != 0 or not png_path.exists() or png_path.stat().st_size == 0:
                 err_msg = stderr.decode("utf-8", errors="replace").strip()
-                raise SafariError(
+                raise SafariPermissionError(
                     "Failed to capture Safari window screenshot. Ensure Safari window is visible "
                     "and grant Screen Recording permission in System Settings → Privacy & Security "
                     f"→ Screen & System Audio Recording. ({err_msg or 'empty capture'})"
@@ -423,7 +483,7 @@ class SafariClient:
     def _assert_writable(self, action_name: str) -> None:
         if is_read_only():
             raise ReadOnlyModeError(
-                f"Action '{action_name}' is disabled because SAFARI_MCP_READ_ONLY is enabled."
+                f"Action '{action_name}' is disabled because SAFARI_READ_ONLY is enabled."
             )
 
     def _assert_url_allowed(self, url: str) -> None:
@@ -437,10 +497,10 @@ class SafariClient:
             )
         if source == "allowlist":
             raise BlockedDomainError(
-                f"Access blocked: URL is not in SAFARI_MCP_ALLOWED_DOMAINS ({detail}): {url}"
+                f"Access blocked: URL is not in SAFARI_ALLOWED_DOMAINS ({detail}): {url}"
             )
         raise BlockedDomainError(
-            f"Access blocked by SAFARI_MCP_BLOCKED_DOMAINS rule '{detail}' for URL: {url}"
+            f"Access blocked by SAFARI_BLOCKED_DOMAINS rule '{detail}' for URL: {url}"
         )
 
     async def _assert_tab_allowed(
@@ -454,6 +514,84 @@ class SafariClient:
         )
         self._assert_url_allowed(info.get("url", ""))
         return info
+
+    async def status(self, *, probe_js: bool = True) -> dict[str, Any]:
+        """Inspect Safari availability, Apple Events JS readiness, and active guardrails."""
+        pol = policy_summary()
+        result: dict[str, Any] = {
+            "version": __version__,
+            "platform": sys.platform,
+            "safari_running": False,
+            "automation_permission": "ok",
+            "window_count": 0,
+            "tab_count": 0,
+            "js_apple_events": "untested",
+            "js_error": None,
+            "policy": pol,
+        }
+        try:
+            tab_data = await self._runner({"action": "list_tabs"}, 15.0)
+        except SafariPermissionError as exc:
+            result["automation_permission"] = "denied"
+            result["js_error"] = str(exc)
+            return result
+
+        windows = tab_data.get("windows") or []
+        result["safari_running"] = bool(tab_data.get("running", False))
+        result["window_count"] = len(windows)
+        result["tab_count"] = sum(len(w.get("tabs") or []) for w in windows)
+
+        if not probe_js or not result["safari_running"]:
+            return result
+
+        # Find a non-blocked http(s) tab for a non-destructive read-only JS probe.
+        probe_target: tuple[int, int] | None = None
+        for win in windows:
+            wid = win.get("window_id")
+            if wid is None:
+                continue
+            tabs = win.get("tabs") or []
+            ordered = sorted(tabs, key=lambda t: not bool(t.get("active")))
+            for tab in ordered:
+                raw_url = str(tab.get("url") or "")
+                if not raw_url.startswith(("http://", "https://")):
+                    continue
+                if check_url_restriction(raw_url) is not None:
+                    continue
+                probe_target = (int(wid), int(tab["tab_index"]))
+                break
+            if probe_target is not None:
+                break
+
+        if probe_target is None:
+            return result
+
+        wid, tidx = probe_target
+        try:
+            probe_res = await self._runner(
+                {
+                    "action": "run_js",
+                    "window_id": wid,
+                    "tab_index": tidx,
+                    "code": "1 + 1",
+                },
+                10.0,
+            )
+            if probe_res.get("result") in (2, "2"):
+                result["js_apple_events"] = "ok"
+            else:
+                result["js_apple_events"] = "untested"
+        except SafariPermissionError as exc:
+            msg = str(exc)
+            result["js_apple_events"] = (
+                "disabled" if "Allow JavaScript from Apple Events" in msg else "permission_denied"
+            )
+            result["js_error"] = msg
+        except SafariError as exc:
+            result["js_apple_events"] = "error"
+            result["js_error"] = str(exc)
+
+        return result
 
     async def list_tabs(
         self,
@@ -563,10 +701,12 @@ class SafariClient:
         domain: str | None = None,
         window_id: int | None = None,
         exclude_active: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        self._assert_writable("close_tabs")
+        if not dry_run:
+            self._assert_writable("close_tabs")
         if not any((query, domain, window_id is not None)):
-            raise SafariError(
+            raise SafariValidationError(
                 "Specify at least one filter for close_tabs: query, domain, or window_id."
             )
 
@@ -580,6 +720,7 @@ class SafariClient:
         )
 
         targets: list[dict[str, int]] = []
+        preview: list[dict[str, Any]] = []
         for win in data.get("windows", []):
             wid = win["window_id"]
             if window_id is not None and wid != window_id:
@@ -599,6 +740,21 @@ class SafariClient:
                 ):
                     continue
                 targets.append({"window_id": wid, "tab_index": tab["tab_index"]})
+                preview.append(
+                    {
+                        "window_id": wid,
+                        "tab_index": tab["tab_index"],
+                        "title": "[Blocked]" if (blocked and redact) else raw_title,
+                        "url": "" if (blocked and redact) else raw_url,
+                    }
+                )
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "would_close_count": len(preview),
+                "would_close": preview,
+            }
 
         if not targets:
             return {"closed_count": 0, "closed": []}
@@ -625,7 +781,7 @@ class SafariClient:
         if action == "get":
             return await self._runner({"action": "get_window_bounds", "window_id": window_id}, 15.0)
         if action != "set":
-            raise SafariError(f"Unsupported window action: {action}")
+            raise SafariValidationError(f"Unsupported window action: {action}")
 
         self._assert_writable("window")
         target_w = width
@@ -633,14 +789,14 @@ class SafariClient:
         if preset is not None:
             preset_dims = WINDOW_PRESETS.get(preset)
             if preset_dims is None:
-                raise SafariError(f"Unknown window preset: {preset}")
+                raise SafariValidationError(f"Unknown window preset: {preset}")
             if target_w is None:
                 target_w = preset_dims[0]
             if target_h is None:
                 target_h = preset_dims[1]
 
         if all(v is None for v in (x, y, target_w, target_h)):
-            raise SafariError(
+            raise SafariValidationError(
                 "Specify preset or at least one of x, y, width, height when action='set'."
             )
 
@@ -668,7 +824,7 @@ class SafariClient:
         tab_info = await self._assert_tab_allowed(window_id, tab_index)
         js_code = (
             f"{self._dom_js}\n"
-            f"window.__safariMcp.dispatch({json.dumps(command)}, {json.dumps(args or {})});"
+            f"window.__safariCli.dispatch({json.dumps(command)}, {json.dumps(args or {})});"
         )
         res = await self._runner(
             {
@@ -692,7 +848,7 @@ class SafariClient:
         except json.JSONDecodeError as exc:
             raise SafariError(f"Malformed DOM response: {raw[:200]}") from exc
         if not envelope.get("ok"):
-            raise SafariError(str(envelope.get("error") or "DOM command failed."))
+            raise _classify_dom_error(str(envelope.get("error") or "DOM command failed."))
         return envelope["data"], res
 
     async def navigate(
@@ -707,7 +863,7 @@ class SafariClient:
     ) -> dict[str, Any]:
         self._assert_writable("navigate")
         if bool(url) == bool(action):
-            raise SafariError(
+            raise SafariValidationError(
                 "Provide exactly one of 'url' or 'action' ('back'|'forward'|'reload')."
             )
 
@@ -754,7 +910,7 @@ class SafariClient:
             "title": info.get("title", ""),
         }
 
-    async def snapshot(
+    async def snapshot_data(
         self,
         *,
         window_id: int | None = None,
@@ -767,7 +923,7 @@ class SafariClient:
         query: str | None = None,
         content_format: Literal["text", "markdown"] = "text",
         reader_mode: bool = False,
-    ) -> str:
+    ) -> dict[str, Any]:
         use_markdown = content_format == "markdown" or reader_mode
         data, meta = await self.run_dom(
             "snapshot",
@@ -791,11 +947,65 @@ class SafariClient:
             )
             data["text"] = md_text
             data["textTruncated"] = md_truncated
+
+        elements = data.get("elements") or []
+        out: dict[str, Any] = {
+            "window_id": meta["window_id"],
+            "tab_index": meta["tab_index"],
+            "title": data.get("title") or "",
+            "url": data.get("url") or "",
+            "ready_state": data.get("readyState") or "unknown",
+            "format": "markdown" if use_markdown else "text",
+            "scroll": data.get("scroll") or {},
+            "cross_origin_iframes": data.get("crossOriginIframes") or [],
+            "total_elements": int(data.get("totalElements", len(elements))),
+            "truncated_elements": bool(data.get("truncatedElements")),
+            "elements": elements,
+            "text": data.get("text") or "",
+            "text_truncated": bool(data.get("textTruncated")),
+        }
+        if data.get("scope"):
+            out["scope"] = data["scope"]
+        if data.get("viewportOnly"):
+            out["viewport_only"] = True
+        if data.get("query"):
+            out["query"] = data["query"]
+        return out
+
+    async def snapshot(
+        self,
+        *,
+        window_id: int | None = None,
+        tab_index: int | None = None,
+        interactive_only: bool = False,
+        max_elements: int = 200,
+        max_text_chars: int = 8000,
+        selector: str | None = None,
+        viewport_only: bool = False,
+        query: str | None = None,
+        content_format: Literal["text", "markdown"] = "text",
+        reader_mode: bool = False,
+    ) -> str:
+        data = await self.snapshot_data(
+            window_id=window_id,
+            tab_index=tab_index,
+            interactive_only=interactive_only,
+            max_elements=max_elements,
+            max_text_chars=max_text_chars,
+            selector=selector,
+            viewport_only=viewport_only,
+            query=query,
+            content_format=content_format,
+            reader_mode=reader_mode,
+        )
+        fmt: Literal["text", "markdown"] = (
+            "markdown" if data.get("format") == "markdown" else "text"
+        )
         return format_snapshot(
             data,
-            meta["window_id"],
-            meta["tab_index"],
-            content_format="markdown" if use_markdown else "text",
+            data["window_id"],
+            data["tab_index"],
+            content_format=fmt,
         )
 
     async def click(
@@ -868,7 +1078,7 @@ class SafariClient:
     ) -> dict[str, Any]:
         self._assert_writable("fill_form")
         if not fields:
-            raise SafariError("Parameter 'fields' must contain at least one field.")
+            raise SafariValidationError("Parameter 'fields' must contain at least one field.")
         data, meta = await self.run_dom(
             "fill_form",
             {
@@ -906,7 +1116,9 @@ class SafariClient:
         self._assert_writable(f"interact:{action}")
         if action == "select":
             if value is None and values is None:
-                raise SafariError("Parameter 'value' or 'values' is required when action='select'.")
+                raise SafariValidationError(
+                    "Parameter 'value' or 'values' is required when action='select'."
+                )
             dom_cmd = "select"
             dom_args: dict[str, Any] = {
                 "ref": ref,
@@ -916,7 +1128,7 @@ class SafariClient:
             }
         elif action == "press_key":
             if not key:
-                raise SafariError("Parameter 'key' is required when action='press_key'.")
+                raise SafariValidationError("Parameter 'key' is required when action='press_key'.")
             dom_cmd = "press_key"
             dom_args = {
                 "ref": ref,
@@ -939,7 +1151,7 @@ class SafariClient:
             dom_args = {"ref": ref, "selector": selector, "checked": action == "check"}
         elif action == "drag":
             if not any((target_ref, target_selector, delta_x is not None, delta_y is not None)):
-                raise SafariError(
+                raise SafariValidationError(
                     "Provide target_ref/target_selector or delta_x/delta_y when action='drag'."
                 )
             dom_cmd = "drag"
@@ -952,7 +1164,7 @@ class SafariClient:
                 "deltaY": delta_y,
             }
         else:
-            raise SafariError(f"Unsupported interact action: {action}")
+            raise SafariValidationError(f"Unsupported interact action: {action}")
 
         data, meta = await self.run_dom(
             dom_cmd,
@@ -1013,7 +1225,7 @@ class SafariClient:
         self._assert_writable("upload_file")
         path_list = [paths] if isinstance(paths, str) else list(paths)
         if not path_list:
-            raise SafariError("Provide at least one local file path to upload.")
+            raise SafariValidationError("Provide at least one local file path to upload.")
 
         max_bytes = get_max_upload_bytes()
         total_bytes = 0
@@ -1022,15 +1234,15 @@ class SafariClient:
         for raw_path in path_list:
             file_path = Path(raw_path).expanduser().resolve()
             if not file_path.exists():
-                raise SafariError(f"Upload file not found: {file_path}")
+                raise SafariNotFoundError(f"Upload file not found: {file_path}")
             if not file_path.is_file():
-                raise SafariError(f"Upload path is not a regular file: {file_path}")
+                raise SafariValidationError(f"Upload path is not a regular file: {file_path}")
             size = file_path.stat().st_size
             total_bytes += size
             if total_bytes > max_bytes:
-                raise SafariError(
+                raise SafariValidationError(
                     f"Total upload size ({total_bytes} bytes) exceeds limit "
-                    f"({max_bytes} bytes; adjust SAFARI_MCP_MAX_UPLOAD_MB)."
+                    f"({max_bytes} bytes; adjust SAFARI_MAX_UPLOAD_MB)."
                 )
             mime, _ = mimetypes.guess_type(file_path.name)
             encoded_files.append(
@@ -1169,12 +1381,12 @@ class SafariClient:
                 load,
             )
         ):
-            raise SafariError(
+            raise SafariValidationError(
                 "Specify at least one condition: text, text_gone, selector, selector_gone, "
                 "url_contains, url_changed=True, js_condition, or load=True."
             )
         if js_condition and not is_eval_js_allowed():
-            raise SafariError("js_condition is disabled by SAFARI_MCP_ALLOW_EVAL_JS=false.")
+            raise SafariPermissionError("js_condition is disabled by SAFARI_ALLOW_EVAL_JS=false.")
 
         initial_url: str | None = None
         if url_changed:
@@ -1223,7 +1435,7 @@ class SafariClient:
             except SafariError as exc:
                 msg = str(exc)
                 fatal = (
-                    isinstance(exc, BlockedDomainError)
+                    isinstance(exc, SafariPermissionError)
                     or "Allow JavaScript from Apple Events" in msg
                     or "Automation permission" in msg
                 )
@@ -1233,7 +1445,7 @@ class SafariClient:
             if time.monotonic() >= deadline:
                 if ignore_transient_errors:
                     return {"ready": False, **last_state}
-                raise SafariError(
+                raise SafariTimeoutError(
                     f"Timed out after {timeout:.1f}s waiting for condition "
                     f"(last readyState={last_state.get('readyState', 'unknown')}, "
                     f"url={last_state.get('url', '')})."
@@ -1354,7 +1566,7 @@ class SafariClient:
                 }
 
             if time.monotonic() >= deadline:
-                raise SafariError(f"Async JavaScript timed out after {timeout:.1f}s.")
+                raise SafariTimeoutError(f"Async JavaScript timed out after {timeout:.1f}s.")
             await asyncio.sleep(poll_interval_seconds)
 
     async def eval_js(
@@ -1368,10 +1580,10 @@ class SafariClient:
     ) -> dict[str, Any]:
         self._assert_writable("eval_js")
         if not is_eval_js_allowed():
-            raise SafariError("eval_js is disabled by SAFARI_MCP_ALLOW_EVAL_JS=false.")
+            raise SafariPermissionError("eval_js is disabled by SAFARI_ALLOW_EVAL_JS=false.")
         stripped = code.strip()
         if not stripped:
-            raise SafariError("JavaScript code cannot be empty.")
+            raise SafariValidationError("JavaScript code cannot be empty.")
 
         tab_info = await self._assert_tab_allowed(window_id, tab_index)
 
@@ -1445,12 +1657,12 @@ class SafariClient:
             }
 
         if source != "url":
-            raise SafariError(f"Unsupported download source: {source}")
+            raise SafariValidationError(f"Unsupported download source: {source}")
 
         tab_info = await self._assert_tab_allowed(window_id, tab_index)
         target_url = normalize_navigation_url(url) if url else str(tab_info.get("url", ""))
         if not target_url:
-            raise SafariError("Provide 'url' or open a web page in the target tab.")
+            raise SafariValidationError("Provide 'url' or open a web page in the target tab.")
         self._assert_url_allowed(target_url)
 
         max_bytes = get_max_download_bytes()
@@ -1493,7 +1705,7 @@ class SafariClient:
         quality: int = 80,
     ) -> tuple[bytes, Literal["jpeg", "png"], dict[str, Any]]:
         if target == "element" and not (ref or selector):
-            raise SafariError("Provide 'ref' or 'selector' when target='element'.")
+            raise SafariValidationError("Provide 'ref' or 'selector' when target='element'.")
 
         # Verify target tab exists and is allowed by policy.
         tab_info = await self._assert_tab_allowed(window_id, tab_index)
@@ -1615,7 +1827,7 @@ class SafariClient:
 
                 raw_png = stitch_vertical_images(slices)
             else:
-                raise SafariError(f"Unsupported screenshot target: {target}")
+                raise SafariValidationError(f"Unsupported screenshot target: {target}")
         finally:
             if annotated:
                 with contextlib.suppress(SafariError):
@@ -1642,4 +1854,13 @@ class SafariClient:
             image_format=image_format,
             quality=max(20, min(quality, 95)),
         )
-        return encoded, image_format, tab_info
+        width, height = image_dimensions(encoded)
+        shot_meta = {
+            **tab_info,
+            "target": target,
+            "format": image_format,
+            "width": width,
+            "height": height,
+            "bytes": len(encoded),
+        }
+        return encoded, image_format, shot_meta

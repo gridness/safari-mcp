@@ -19,15 +19,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-BLOCKED_DOMAINS_ENV = "SAFARI_MCP_BLOCKED_DOMAINS"
-ALLOWED_DOMAINS_ENV = "SAFARI_MCP_ALLOWED_DOMAINS"
-ALLOW_EVAL_JS_ENV = "SAFARI_MCP_ALLOW_EVAL_JS"
-RESPECT_SCREEN_TIME_ENV = "SAFARI_MCP_RESPECT_SCREEN_TIME"
-SCREEN_TIME_PLIST_ENV = "SAFARI_MCP_SCREEN_TIME_PLIST"
-READ_ONLY_ENV = "SAFARI_MCP_READ_ONLY"
-REDACT_BLOCKED_TABS_ENV = "SAFARI_MCP_REDACT_BLOCKED_TABS"
-MAX_UPLOAD_MB_ENV = "SAFARI_MCP_MAX_UPLOAD_MB"
-MAX_DOWNLOAD_MB_ENV = "SAFARI_MCP_MAX_DOWNLOAD_MB"
+BLOCKED_DOMAINS_ENV = "SAFARI_BLOCKED_DOMAINS"
+ALLOWED_DOMAINS_ENV = "SAFARI_ALLOWED_DOMAINS"
+ALLOW_EVAL_JS_ENV = "SAFARI_ALLOW_EVAL_JS"
+RESPECT_SCREEN_TIME_ENV = "SAFARI_RESPECT_SCREEN_TIME"
+SCREEN_TIME_PLIST_ENV = "SAFARI_SCREEN_TIME_PLIST"
+READ_ONLY_ENV = "SAFARI_READ_ONLY"
+REDACT_BLOCKED_TABS_ENV = "SAFARI_REDACT_BLOCKED_TABS"
+MAX_UPLOAD_MB_ENV = "SAFARI_MAX_UPLOAD_MB"
+MAX_DOWNLOAD_MB_ENV = "SAFARI_MAX_DOWNLOAD_MB"
+WINDOW_ID_ENV = "SAFARI_WINDOW_ID"
+TAB_INDEX_ENV = "SAFARI_TAB_INDEX"
 
 _FALSY_VALUES = frozenset({"0", "false", "no", "off"})
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -117,19 +119,19 @@ def _parse_domain_list(raw: str) -> tuple[str, ...]:
 
 
 def get_blocked_domains(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    """Read blocked domain rules from SAFARI_MCP_BLOCKED_DOMAINS."""
+    """Read blocked domain rules from SAFARI_BLOCKED_DOMAINS."""
     source = os.environ if env is None else env
     return _parse_domain_list(source.get(BLOCKED_DOMAINS_ENV, ""))
 
 
 def get_allowed_domains(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    """Read allowlisted domain rules from SAFARI_MCP_ALLOWED_DOMAINS."""
+    """Read allowlisted domain rules from SAFARI_ALLOWED_DOMAINS."""
     source = os.environ if env is None else env
     return _parse_domain_list(source.get(ALLOWED_DOMAINS_ENV, ""))
 
 
 def get_allow_rules(env: Mapping[str, str] | None = None) -> tuple[BlockRule, ...]:
-    """Return normalized allowlist rules from SAFARI_MCP_ALLOWED_DOMAINS."""
+    """Return normalized allowlist rules from SAFARI_ALLOWED_DOMAINS."""
     return tuple(
         BlockRule(host=domain, path_prefix="", source="allowlist")
         for domain in get_allowed_domains(env)
@@ -137,21 +139,21 @@ def get_allow_rules(env: Mapping[str, str] | None = None) -> tuple[BlockRule, ..
 
 
 def is_screen_time_enabled(env: Mapping[str, str] | None = None) -> bool:
-    """Return True unless SAFARI_MCP_RESPECT_SCREEN_TIME is explicitly disabled."""
+    """Return True unless SAFARI_RESPECT_SCREEN_TIME is explicitly disabled."""
     source = os.environ if env is None else env
     raw = source.get(RESPECT_SCREEN_TIME_ENV, "true").strip().lower()
     return raw not in _FALSY_VALUES
 
 
 def is_read_only(env: Mapping[str, str] | None = None) -> bool:
-    """Return True when SAFARI_MCP_READ_ONLY is enabled."""
+    """Return True when SAFARI_READ_ONLY is enabled."""
     source = os.environ if env is None else env
     raw = source.get(READ_ONLY_ENV, "").strip().lower()
     return raw in _TRUTHY_VALUES
 
 
 def should_redact_blocked_tabs(env: Mapping[str, str] | None = None) -> bool:
-    """Return True when SAFARI_MCP_REDACT_BLOCKED_TABS is enabled."""
+    """Return True when SAFARI_REDACT_BLOCKED_TABS is enabled."""
     source = os.environ if env is None else env
     raw = source.get(REDACT_BLOCKED_TABS_ENV, "").strip().lower()
     return raw in _TRUTHY_VALUES
@@ -178,13 +180,35 @@ def _parse_mb_limit(
 
 
 def get_max_upload_bytes(env: Mapping[str, str] | None = None) -> int:
-    """Maximum total upload size in bytes (SAFARI_MCP_MAX_UPLOAD_MB, default 25 MB)."""
+    """Maximum total upload size in bytes (SAFARI_MAX_UPLOAD_MB, default 25 MB)."""
     return _parse_mb_limit(MAX_UPLOAD_MB_ENV, default_mb=25.0, min_mb=1.0, max_mb=100.0, env=env)
 
 
 def get_max_download_bytes(env: Mapping[str, str] | None = None) -> int:
-    """Maximum download size in bytes (SAFARI_MCP_MAX_DOWNLOAD_MB, default 50 MB)."""
+    """Maximum download size in bytes (SAFARI_MAX_DOWNLOAD_MB, default 50 MB)."""
     return _parse_mb_limit(MAX_DOWNLOAD_MB_ENV, default_mb=50.0, min_mb=1.0, max_mb=200.0, env=env)
+
+
+def _parse_optional_int(raw: str) -> int | None:
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        return int(stripped)
+    except ValueError:
+        return None
+
+
+def get_default_window_id(env: Mapping[str, str] | None = None) -> int | None:
+    """Read optional ambient window_id from SAFARI_WINDOW_ID."""
+    source = os.environ if env is None else env
+    return _parse_optional_int(source.get(WINDOW_ID_ENV, ""))
+
+
+def get_default_tab_index(env: Mapping[str, str] | None = None) -> int | None:
+    """Read optional ambient 1-based tab_index from SAFARI_TAB_INDEX."""
+    source = os.environ if env is None else env
+    return _parse_optional_int(source.get(TAB_INDEX_ENV, ""))
 
 
 def _default_screen_time_plist_paths(env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
@@ -265,7 +289,7 @@ def load_screen_time_rules(
 
 
 def get_block_rules(env: Mapping[str, str] | None = None) -> tuple[BlockRule, ...]:
-    """Return merged block rules from SAFARI_MCP_BLOCKED_DOMAINS and macOS Screen Time."""
+    """Return merged block rules from SAFARI_BLOCKED_DOMAINS and macOS Screen Time."""
     rules: list[BlockRule] = []
     seen: set[tuple[str, str]] = set()
 
@@ -351,7 +375,28 @@ def check_url_restriction(
 
 
 def is_eval_js_allowed(env: Mapping[str, str] | None = None) -> bool:
-    """Return False when SAFARI_MCP_ALLOW_EVAL_JS is explicitly disabled."""
+    """Return False when SAFARI_ALLOW_EVAL_JS is explicitly disabled."""
     source = os.environ if env is None else env
     raw = source.get(ALLOW_EVAL_JS_ENV, "true").strip().lower()
     return raw not in _FALSY_VALUES
+
+
+def policy_summary(env: Mapping[str, str] | None = None) -> dict[str, object]:
+    """Return a JSON-serializable summary of active policy guardrails."""
+    screen_time_enabled = is_screen_time_enabled(env)
+    screen_time_rules = load_screen_time_rules(env=env) if screen_time_enabled else ()
+    blocked = get_blocked_domains(env)
+    allowed = get_allowed_domains(env)
+    return {
+        "screen_time_enabled": screen_time_enabled,
+        "screen_time_rules": len(screen_time_rules),
+        "blocked_domains": list(blocked),
+        "allowed_domains": list(allowed),
+        "read_only": is_read_only(env),
+        "redact_blocked_tabs": should_redact_blocked_tabs(env),
+        "allow_eval_js": is_eval_js_allowed(env),
+        "max_upload_mb": round(get_max_upload_bytes(env) / (1024 * 1024), 2),
+        "max_download_mb": round(get_max_download_bytes(env) / (1024 * 1024), 2),
+        "default_window_id": get_default_window_id(env),
+        "default_tab_index": get_default_tab_index(env),
+    }
