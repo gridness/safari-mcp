@@ -34,4 +34,4 @@ def test_bridge_js_in_node() -> None:
         f"Node bridge harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
     payload = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert payload == {"ok": True, "tests": 7}
+    assert payload == {"ok": True, "tests": 9}

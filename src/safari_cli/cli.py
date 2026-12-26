@@ -34,7 +34,7 @@ from safari_cli.cli_output import (
     render_status_text,
     render_tabs_text,
 )
-from safari_cli.policy import get_default_tab_index, get_default_window_id
+from safari_cli.policy import get_default_tab_index, get_default_window_id, is_debug_timing
 
 
 def _make_app(help_text: str, *, no_args_is_help: bool = True) -> typer.Typer:
@@ -107,6 +107,36 @@ def _resolve_target(window_id: int | None, tab_index: int | None) -> tuple[int |
     return wid, tidx
 
 
+def _exec_safari(
+    fn: Callable[[Any], Coroutine[Any, Any, Any]],
+    *,
+    text: bool = False,
+) -> Any:
+    debug = is_debug_timing()
+    t0 = time.perf_counter() if debug else 0.0
+    client: Any = None
+    try:
+        client = _create_client()
+        result = asyncio.run(fn(client))
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        if debug:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            calls = getattr(client, "bridge_call_count", 0)
+            sys.stderr.write(
+                f"[safari timing] total_ms={elapsed_ms:.1f} bridge_calls={calls} ok=false\n"
+            )
+        emit_error(exc, text=text)
+    if debug:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        calls = getattr(client, "bridge_call_count", 0)
+        sys.stderr.write(
+            f"[safari timing] total_ms={elapsed_ms:.1f} bridge_calls={calls} ok=true\n"
+        )
+    return result
+
+
 def _run_safari(
     fn: Callable[[Any], Coroutine[Any, Any, Any]],
     *,
@@ -115,13 +145,7 @@ def _run_safari(
     raw: bool = False,
     text_renderer: Callable[[Any], str] | None = None,
 ) -> None:
-    try:
-        client = _create_client()
-        result = asyncio.run(fn(client))
-    except typer.Exit:
-        raise
-    except Exception as exc:
-        emit_error(exc, text=text)
+    result = _exec_safari(fn, text=text)
     emit(result, text=text, pretty=pretty, raw=raw, text_renderer=text_renderer)
 
 
@@ -171,6 +195,10 @@ def cmd_status(
 
 @app.command("tabs")
 def cmd_tabs(
+    window_id: Annotated[
+        int | None,
+        typer.Option("-w", "--window", help="Filter to a single Safari window_id."),
+    ] = None,
     query: Annotated[
         str | None,
         typer.Option("--query", "-q", help="Case-insensitive filter matching tab title or URL."),
@@ -184,7 +212,7 @@ def cmd_tabs(
 ) -> None:
     """List open Safari windows and tabs."""
     _run_safari(
-        lambda c: c.list_tabs(query=query, domain=domain),
+        lambda c: c.list_tabs(query=query, domain=domain, window_id=window_id),
         text=text,
         pretty=pretty,
         text_renderer=render_tabs_text,
@@ -680,25 +708,20 @@ def cmd_shot(
 ) -> None:
     """Capture a Safari window, viewport, element, or stitched full-page screenshot."""
     wid, tidx = _resolve_target(window_id, tab_index)
-    try:
-        client = _create_client()
-        data, fmt, meta = asyncio.run(
-            client.screenshot(
-                window_id=wid,
-                tab_index=tidx,
-                target=target,
-                ref=ref,
-                selector=selector,
-                annotate=annotate,
-                max_width=max_width,
-                image_format=image_format,
-                quality=quality,
-            )
-        )
-    except typer.Exit:
-        raise
-    except Exception as exc:
-        emit_error(exc, text=text)
+    data, fmt, meta = _exec_safari(
+        lambda c: c.screenshot(
+            window_id=wid,
+            tab_index=tidx,
+            target=target,
+            ref=ref,
+            selector=selector,
+            annotate=annotate,
+            max_width=max_width,
+            image_format=image_format,
+            quality=quality,
+        ),
+        text=text,
+    )
 
     if to_stdout:
         sys.stdout.buffer.write(data)
@@ -780,21 +803,16 @@ def cmd_eval(
         emit_error(exc, text=text)
 
     wid, tidx = _resolve_target(window_id, tab_index)
-    try:
-        client = _create_client()
-        res = asyncio.run(
-            client.eval_js(
-                source,
-                await_promise=await_promise,
-                timeout_seconds=timeout,
-                window_id=wid,
-                tab_index=tidx,
-            )
-        )
-    except typer.Exit:
-        raise
-    except Exception as exc:
-        emit_error(exc, text=text)
+    res = _exec_safari(
+        lambda c: c.eval_js(
+            source,
+            await_promise=await_promise,
+            timeout_seconds=timeout,
+            window_id=wid,
+            tab_index=tidx,
+        ),
+        text=text,
+    )
 
     if raw:
         if res.get("is_undefined"):

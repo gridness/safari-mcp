@@ -35,8 +35,12 @@ fmt:
 test *args:
     uv run pytest {{args}}
 
-# Run all checks (JS syntax, lint, format, typecheck, tests)
-check: check-js lint typecheck test
+# Check lockfile sync with pyproject.toml
+check-lock:
+    uv lock --check
+
+# Run all checks (JS syntax, lockfile, lint, format, typecheck, tests)
+check: check-js check-lock lint typecheck test
 
 # Build sdist and wheel
 build:

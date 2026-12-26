@@ -38,10 +38,12 @@ from safari_cli.policy import (
     check_url_restriction,
     get_max_download_bytes,
     get_max_upload_bytes,
+    is_debug_timing,
     is_eval_js_allowed,
     is_read_only,
     normalize_domain,
     policy_summary,
+    serialize_url_policy,
     should_redact_blocked_tabs,
 )
 from safari_cli.skill_cmd import inspect_skill_status, resolve_target_dirs
@@ -49,7 +51,7 @@ from safari_cli.skill_cmd import inspect_skill_status, resolve_target_dirs
 BridgeRunner = Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]
 CaptureRunner = Callable[[int], Awaitable[bytes]]
 
-DOM_ENGINE_VERSION = 3
+DOM_ENGINE_VERSION = 4
 
 _JS_STATEMENT_KEYWORDS = frozenset(
     {
@@ -148,6 +150,8 @@ def _classify_jxa_error(
     code: str | None = None,
 ) -> SafariError:
     translated = _translate_jxa_error(message, error_number)
+    if code == "BLOCKED_DOMAIN":
+        return BlockedDomainError(translated)
     if code in {"WINDOW_NOT_FOUND", "TAB_NOT_FOUND", "NO_WINDOWS", "SAFARI_NOT_RUNNING"}:
         return SafariNotFoundError(translated)
     lower = message.lower()
@@ -530,6 +534,25 @@ class SafariClient:
         self._capture_runner = capture_runner or self._default_capture_window
         self._dom_js = _load_asset_text("dom.js")
         self._engine_tabs: set[tuple[int, int]] = set()
+        self.bridge_call_count: int = 0
+
+    async def _call_bridge(
+        self,
+        payload: dict[str, Any],
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        self.bridge_call_count += 1
+        debug = is_debug_timing()
+        t0 = time.perf_counter() if debug else 0.0
+        try:
+            return await self._runner(payload, timeout)
+        finally:
+            if debug:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                action = payload.get("action", "unknown")
+                code_len = len(str(payload.get("code") or "")) if action == "run_js" else 0
+                extra = f" code_bytes={code_len}" if code_len else ""
+                sys.stderr.write(f"[safari timing] action={action} ms={elapsed_ms:.1f}{extra}\n")
 
     async def _default_run_bridge(
         self,
@@ -642,12 +665,34 @@ class SafariClient:
         window_id: int | None,
         tab_index: int | None,
     ) -> dict[str, Any]:
-        info = await self._runner(
+        info = await self._call_bridge(
             {"action": "get_tab_info", "window_id": window_id, "tab_index": tab_index},
             15.0,
         )
         self._assert_url_allowed(info.get("url", ""))
         return info
+
+    async def _run_js(
+        self,
+        code: str,
+        *,
+        window_id: int | None,
+        tab_index: int | None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        res = await self._call_bridge(
+            {
+                "action": "run_js",
+                "window_id": window_id,
+                "tab_index": tab_index,
+                "code": code,
+                "policy": serialize_url_policy(),
+            },
+            timeout,
+        )
+        # Defense-in-depth for custom/mocked runners that ignore inline policy.
+        self._assert_url_allowed(str(res.get("url", "")))
+        return res
 
     async def status(self, *, probe_js: bool = True) -> dict[str, Any]:
         """Inspect Safari availability, Apple Events JS readiness, and active guardrails."""
@@ -671,7 +716,7 @@ class SafariClient:
             "skills": skill_targets,
         }
         try:
-            tab_data = await self._runner({"action": "list_tabs"}, 15.0)
+            tab_data = await self._call_bridge({"action": "list_tabs"}, 15.0)
         except SafariPermissionError as exc:
             result["automation_permission"] = "denied"
             result["js_error"] = str(exc)
@@ -709,7 +754,7 @@ class SafariClient:
 
         wid, tidx = probe_target
         try:
-            probe_res = await self._runner(
+            probe_res = await self._call_bridge(
                 {
                     "action": "run_js",
                     "window_id": wid,
@@ -739,8 +784,9 @@ class SafariClient:
         *,
         query: str | None = None,
         domain: str | None = None,
+        window_id: int | None = None,
     ) -> dict[str, Any]:
-        data = await self._runner({"action": "list_tabs"}, 15.0)
+        data = await self._call_bridge({"action": "list_tabs"}, 15.0)
         redact = should_redact_blocked_tabs()
         q_lower = query.strip().lower() if query else ""
         domain_rule = (
@@ -752,6 +798,8 @@ class SafariClient:
 
         filtered_windows: list[dict[str, Any]] = []
         for win in data.get("windows", []):
+            if window_id is not None and win.get("window_id") != window_id:
+                continue
             kept_tabs: list[dict[str, Any]] = []
             for tab in win.get("tabs", []):
                 raw_url = str(tab.get("url", ""))
@@ -790,7 +838,7 @@ class SafariClient:
         self._assert_writable("open_tab")
         normalized = normalize_navigation_url(url)
         self._assert_url_allowed(normalized)
-        return await self._runner(
+        return await self._call_bridge(
             {
                 "action": "open_tab",
                 "url": normalized,
@@ -809,7 +857,7 @@ class SafariClient:
         bring_to_front: bool = True,
     ) -> dict[str, Any]:
         self._assert_writable("focus_tab")
-        return await self._runner(
+        return await self._call_bridge(
             {
                 "action": "focus_tab",
                 "window_id": window_id,
@@ -826,7 +874,7 @@ class SafariClient:
         tab_index: int | None = None,
     ) -> dict[str, Any]:
         self._assert_writable("close_tab")
-        return await self._runner(
+        return await self._call_bridge(
             {
                 "action": "close_tab",
                 "window_id": window_id,
@@ -851,7 +899,7 @@ class SafariClient:
                 "Specify at least one filter for close_tabs: query, domain, or window_id."
             )
 
-        data = await self._runner({"action": "list_tabs"}, 15.0)
+        data = await self._call_bridge({"action": "list_tabs"}, 15.0)
         redact = should_redact_blocked_tabs()
         q_lower = query.strip().lower() if query else ""
         domain_rule = (
@@ -900,7 +948,7 @@ class SafariClient:
         if not targets:
             return {"closed_count": 0, "closed": []}
 
-        res = await self._runner({"action": "close_tabs", "targets": targets}, 20.0)
+        res = await self._call_bridge({"action": "close_tabs", "targets": targets}, 20.0)
         if redact:
             for item in res.get("closed", []):
                 if check_url_restriction(str(item.get("url", ""))) is not None:
@@ -920,7 +968,9 @@ class SafariClient:
         preset: Literal["mobile", "tablet", "desktop"] | None = None,
     ) -> dict[str, Any]:
         if action == "get":
-            return await self._runner({"action": "get_window_bounds", "window_id": window_id}, 15.0)
+            return await self._call_bridge(
+                {"action": "get_window_bounds", "window_id": window_id}, 15.0
+            )
         if action != "set":
             raise SafariValidationError(f"Unsupported window action: {action}")
 
@@ -941,7 +991,7 @@ class SafariClient:
                 "Specify preset or at least one of x, y, width, height when action='set'."
             )
 
-        return await self._runner(
+        return await self._call_bridge(
             {
                 "action": "set_window_bounds",
                 "window_id": window_id,
@@ -962,10 +1012,11 @@ class SafariClient:
         tab_index: int | None = None,
         timeout: float = 30.0,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        tab_info = await self._assert_tab_allowed(window_id, tab_index)
-        wid = int(tab_info["window_id"])
-        tidx = int(tab_info["tab_index"])
-        tab_key = (wid, tidx)
+        tab_key = (
+            (int(window_id), int(tab_index))
+            if window_id is not None and tab_index is not None
+            else None
+        )
         dispatch_call = (
             f"window.__safariCli.dispatch({json.dumps(command)}, {json.dumps(args or {})})"
         )
@@ -973,20 +1024,17 @@ class SafariClient:
         res: dict[str, Any] | None = None
         envelope: dict[str, Any] | None = None
 
-        if tab_key in self._engine_tabs:
+        if tab_key is not None and tab_key in self._engine_tabs:
             fast_code = (
                 f"(window.__safariCli && window.__safariCli.version === {DOM_ENGINE_VERSION}) "
                 f"? {dispatch_call} "
                 ": JSON.stringify({ok:false,needsEngine:true});"
             )
-            fast_res = await self._runner(
-                {
-                    "action": "run_js",
-                    "window_id": wid,
-                    "tab_index": tidx,
-                    "code": fast_code,
-                },
-                timeout,
+            fast_res = await self._run_js(
+                fast_code,
+                window_id=window_id,
+                tab_index=tab_index,
+                timeout=timeout,
             )
             fast_raw = fast_res.get("result")
             if isinstance(fast_raw, str) and fast_raw:
@@ -1002,14 +1050,11 @@ class SafariClient:
 
         if res is None or envelope is None:
             js_code = f"{self._dom_js}\n{dispatch_call};"
-            res = await self._runner(
-                {
-                    "action": "run_js",
-                    "window_id": wid,
-                    "tab_index": tidx,
-                    "code": js_code,
-                },
-                timeout,
+            res = await self._run_js(
+                js_code,
+                window_id=window_id,
+                tab_index=tab_index,
+                timeout=timeout,
             )
             raw = res.get("result")
             if raw is None or raw == "":
@@ -1023,7 +1068,10 @@ class SafariClient:
                 envelope = json.loads(raw)
             except json.JSONDecodeError as exc:
                 raise SafariError(f"Malformed DOM response: {raw[:200]}") from exc
-            self._engine_tabs.add(tab_key)
+            resolved_wid = res.get("window_id")
+            resolved_tidx = res.get("tab_index")
+            if resolved_wid is not None and resolved_tidx is not None:
+                self._engine_tabs.add((int(resolved_wid), int(resolved_tidx)))
 
         if not envelope.get("ok"):
             raise _classify_dom_error(str(envelope.get("error") or "DOM command failed."))
@@ -1048,7 +1096,7 @@ class SafariClient:
         if url is not None:
             normalized = normalize_navigation_url(url)
             self._assert_url_allowed(normalized)
-            info = await self._runner(
+            info = await self._call_bridge(
                 {
                     "action": "navigate_url",
                     "url": normalized,
@@ -1077,7 +1125,7 @@ class SafariClient:
                 timeout_seconds=min(max(timeout_seconds, 1.0), 60.0),
                 ignore_transient_errors=True,
             )
-            info = await self._runner(
+            info = await self._call_bridge(
                 {"action": "get_tab_info", "window_id": target_win, "tab_index": target_tab},
                 15.0,
             )
@@ -1577,10 +1625,14 @@ class SafariClient:
         if js_condition and not is_eval_js_allowed():
             raise SafariPermissionError("js_condition is disabled by SAFARI_ALLOW_EVAL_JS=false.")
 
+        target_win = window_id
+        target_tab = tab_index
         initial_url: str | None = None
         if url_changed:
             tab_info = await self._assert_tab_allowed(window_id, tab_index)
             initial_url = str(tab_info.get("url", ""))
+            target_win = int(tab_info["window_id"])
+            target_tab = int(tab_info["tab_index"])
 
         timeout = min(max(timeout_seconds, 0.5), 60.0)
         interval = min(max(poll_interval_seconds, 0.1), 2.0)
@@ -1601,9 +1653,11 @@ class SafariClient:
                         "minText": min_text,
                         "load": load,
                     },
-                    window_id=window_id,
-                    tab_index=tab_index,
+                    window_id=target_win,
+                    tab_index=target_tab,
                 )
+                target_win = meta["window_id"]
+                target_tab = meta["tab_index"]
                 last_state = data
                 ready = bool(data.get("ready"))
                 if ready and js_condition:
@@ -1646,22 +1700,19 @@ class SafariClient:
         self,
         stripped: str,
         *,
-        window_id: int,
-        tab_index: int,
+        window_id: int | None,
+        tab_index: int | None,
     ) -> dict[str, Any]:
         raw: Any = None
         meta: dict[str, Any] = {}
         order = (False, True) if _looks_like_js_statements(stripped) else (True, False)
         for as_expr in order:
             wrapped = wrap_eval_js(stripped, as_expression=as_expr)
-            meta = await self._runner(
-                {
-                    "action": "run_js",
-                    "window_id": window_id,
-                    "tab_index": tab_index,
-                    "code": wrapped,
-                },
-                30.0,
+            meta = await self._run_js(
+                wrapped,
+                window_id=window_id,
+                tab_index=tab_index,
+                timeout=30.0,
             )
             raw = meta.get("result")
             if isinstance(raw, str) and raw:
@@ -1693,8 +1744,8 @@ class SafariClient:
     async def _run_async_js_job(
         self,
         *,
-        window_id: int,
-        tab_index: int,
+        window_id: int | None,
+        tab_index: int | None,
         start_scripts: list[str],
         job_id: str,
         timeout_seconds: float,
@@ -1703,14 +1754,11 @@ class SafariClient:
         raw: Any = None
         meta: dict[str, Any] = {}
         for script in start_scripts:
-            meta = await self._runner(
-                {
-                    "action": "run_js",
-                    "window_id": window_id,
-                    "tab_index": tab_index,
-                    "code": script,
-                },
-                30.0,
+            meta = await self._run_js(
+                script,
+                window_id=window_id,
+                tab_index=tab_index,
+                timeout=30.0,
             )
             raw = meta.get("result")
             if isinstance(raw, str) and raw:
@@ -1722,19 +1770,18 @@ class SafariClient:
                 "(syntax error, Start Page, or restricted tab)."
             )
 
+        resolved_win = meta["window_id"]
+        resolved_tab = meta["tab_index"]
         timeout = min(max(timeout_seconds, 0.5), 120.0)
         deadline = time.monotonic() + timeout
         poll_code = wrap_poll_async_job(job_id)
 
         while True:
-            poll_meta = await self._runner(
-                {
-                    "action": "run_js",
-                    "window_id": window_id,
-                    "tab_index": tab_index,
-                    "code": poll_code,
-                },
-                15.0,
+            poll_meta = await self._run_js(
+                poll_code,
+                window_id=resolved_win,
+                tab_index=resolved_tab,
+                timeout=15.0,
             )
             poll_raw = poll_meta.get("result")
             if not isinstance(poll_raw, str) or not poll_raw:
@@ -1776,20 +1823,18 @@ class SafariClient:
         if not stripped:
             raise SafariValidationError("JavaScript code cannot be empty.")
 
-        tab_info = await self._assert_tab_allowed(window_id, tab_index)
-
         if not await_promise:
             return await self._eval_js_sync_unchecked(
                 stripped,
-                window_id=tab_info["window_id"],
-                tab_index=tab_info["tab_index"],
+                window_id=window_id,
+                tab_index=tab_index,
             )
 
         job_id = uuid.uuid4().hex
         order = (False, True) if _looks_like_js_statements(stripped) else (True, False)
         return await self._run_async_js_job(
-            window_id=tab_info["window_id"],
-            tab_index=tab_info["tab_index"],
+            window_id=window_id,
+            tab_index=tab_index,
             start_scripts=[
                 wrap_eval_js_async(stripped, job_id, as_expression=as_expr) for as_expr in order
             ],
@@ -1905,7 +1950,7 @@ class SafariClient:
 
         switched_from: int | None = None
         if tab_index is not None:
-            switch_res = await self._runner(
+            switch_res = await self._call_bridge(
                 {"action": "switch_tab_silent", "window_id": target_win, "tab_index": target_tab},
                 15.0,
             )
@@ -1929,7 +1974,7 @@ class SafariClient:
             if target == "window":
                 raw_png = await self._capture_runner(target_win)
             elif target in ("viewport", "element"):
-                bounds_res = await self._runner(
+                bounds_res = await self._call_bridge(
                     {"action": "get_window_bounds", "window_id": target_win},
                     15.0,
                 )
@@ -1953,7 +1998,7 @@ class SafariClient:
                     element_rect=metrics.get("elementRect") if target == "element" else None,
                 )
             elif target == "full_page":
-                bounds_res = await self._runner(
+                bounds_res = await self._call_bridge(
                     {"action": "get_window_bounds", "window_id": target_win},
                     15.0,
                 )
@@ -2030,7 +2075,7 @@ class SafariClient:
                     )
             if switched_from is not None:
                 with contextlib.suppress(SafariError):
-                    await self._runner(
+                    await self._call_bridge(
                         {
                             "action": "switch_tab_silent",
                             "window_id": target_win,

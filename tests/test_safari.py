@@ -23,6 +23,7 @@ from safari_cli.policy import (
     ALLOW_EVAL_JS_ENV,
     ALLOWED_DOMAINS_ENV,
     BLOCKED_DOMAINS_ENV,
+    DEBUG_TIMING_ENV,
     MAX_UPLOAD_MB_ENV,
     READ_ONLY_ENV,
     REDACT_BLOCKED_TABS_ENV,
@@ -183,6 +184,12 @@ async def test_list_tabs_filtering_and_redaction(monkeypatch: pytest.MonkeyPatch
     py = await client.list_tabs(query="python")
     assert [t["tab_index"] for t in py["windows"][0]["tabs"]] == [1]
 
+    # Filter by window_id
+    w_hit = await client.list_tabs(window_id=10)
+    assert len(w_hit["windows"]) == 1 and w_hit["windows"][0]["window_id"] == 10
+    w_miss = await client.list_tabs(window_id=999)
+    assert w_miss["windows"] == []
+
     # Redact blocked tabs
     monkeypatch.setenv(REDACT_BLOCKED_TABS_ENV, "true")
     redacted = await client.list_tabs()
@@ -197,18 +204,25 @@ async def test_list_tabs_filtering_and_redaction(monkeypatch: pytest.MonkeyPatch
 
 async def test_blocked_and_allowlisted_domains(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(BLOCKED_DOMAINS_ENV, "secret.bank")
-    calls: list[str] = []
+    calls: list[dict[str, Any]] = []
 
     async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
-        calls.append(payload["action"])
-        if payload["action"] == "get_tab_info":
+        calls.append(payload)
+        if payload["action"] == "run_js":
+            # Verify inline policy was forwarded so bridge.js blocks before doJavaScript,
+            # and also exercise defense-in-depth check on returned tab URL.
+            assert any(
+                r["host"] == "secret.bank"
+                for r in (payload.get("policy") or {}).get("block_rules", [])
+            )
             return {
                 "window_id": 1,
                 "tab_index": 1,
                 "title": "Vault",
                 "url": "https://app.secret.bank/",
+                "result": json.dumps({"ok": True, "data": {}}),
             }
-        raise AssertionError(f"Should never execute {payload['action']} on blocked tab")
+        raise AssertionError(f"Unexpected action {payload['action']}")
 
     client = SafariClient(runner=runner)
 
@@ -218,7 +232,7 @@ async def test_blocked_and_allowlisted_domains(monkeypatch: pytest.MonkeyPatch) 
 
     with pytest.raises(BlockedDomainError, match="SAFARI_BLOCKED_DOMAINS"):
         await client.snapshot()
-    assert calls == ["get_tab_info"]
+    assert [c["action"] for c in calls] == ["run_js"]
 
     # Allowlist mode
     monkeypatch.delenv(BLOCKED_DOMAINS_ENV)
@@ -552,10 +566,10 @@ def test_looks_like_js_statements() -> None:
 
 async def test_eval_js_sync_and_async_promise() -> None:
     attempts: list[str] = []
+    actions: list[str] = []
 
     async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
-        if payload["action"] == "get_tab_info":
-            return {"window_id": 7, "tab_index": 2, "title": "Test", "url": "https://example.com"}
+        actions.append(payload["action"])
         if payload["action"] == "run_js":
             code = payload["code"]
             attempts.append(code)
@@ -606,9 +620,10 @@ async def test_eval_js_sync_and_async_promise() -> None:
         raise AssertionError(payload)
 
     client = SafariClient(runner=runner)
-    # Statement block skips wasted expression attempt (1 run_js call, not 2)
+    # Statement block skips wasted expression attempt AND skips get_tab_info (1 total bridge call)
     res = await client.eval_js("const x = 40; return x + 2;")
     assert len(attempts) == 1
+    assert actions == ["run_js"]
     assert "return (\n" not in attempts[0]
     assert res["result"] == 42
 
@@ -624,12 +639,12 @@ async def test_eval_js_sync_and_async_promise() -> None:
 
 async def test_run_dom_reuses_injected_engine_and_recovers_after_navigation() -> None:
     js_payloads: list[str] = []
+    actions: list[str] = []
     call_idx = 0
 
     async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         nonlocal call_idx
-        if payload["action"] == "get_tab_info":
-            return {"window_id": 3, "tab_index": 1, "title": "App", "url": "https://example.com"}
+        actions.append(payload["action"])
         if payload["action"] == "run_js":
             call_idx += 1
             code = payload["code"]
@@ -653,16 +668,39 @@ async def test_run_dom_reuses_injected_engine_and_recovers_after_navigation() ->
         raise AssertionError(payload)
 
     client = SafariClient(runner=runner)
-    await client.run_dom("wait_check", {"load": True})
-    await client.run_dom("wait_check", {"load": True})
-    await client.run_dom("wait_check", {"load": True})
+    await client.run_dom("wait_check", {"load": True}, window_id=3, tab_index=1)
+    await client.run_dom("wait_check", {"load": True}, window_id=3, tab_index=1)
+    await client.run_dom("wait_check", {"load": True}, window_id=3, tab_index=1)
 
-    # Call 1 injects full dom.js; Call 2 uses short fast-path; Call 3 misses -> Call 4 reinjects
+    # Zero get_tab_info calls: #1 injects dom.js, #2 fast-paths, #3 misses -> #4 reinjects
+    assert actions == ["run_js", "run_js", "run_js", "run_js"]
     assert len(js_payloads) == 4
     assert len(js_payloads[0]) > 10000
     assert len(js_payloads[1]) < 500
     assert len(js_payloads[2]) < 500
     assert len(js_payloads[3]) > 10000
+
+
+async def test_debug_timing_emits_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(DEBUG_TIMING_ENV, "1")
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        return {
+            "window_id": 1,
+            "tab_index": 1,
+            "title": "T",
+            "url": "https://example.com",
+            "result": json.dumps({"ok": True, "isUndefined": False, "data": 1}),
+        }
+
+    client = SafariClient(runner=runner)
+    await client.eval_js("1")
+    err = capsys.readouterr().err
+    assert "[safari timing] action=run_js" in err
+    assert client.bridge_call_count == 1
 
 
 async def test_wait_min_text_and_devtools_options_validation() -> None:

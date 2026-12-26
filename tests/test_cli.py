@@ -31,6 +31,7 @@ from safari_cli.cli_output import (
 from safari_cli.policy import (
     ALLOW_EVAL_JS_ENV,
     BLOCKED_DOMAINS_ENV,
+    DEBUG_TIMING_ENV,
     READ_ONLY_ENV,
     RESPECT_SCREEN_TIME_ENV,
     TAB_INDEX_ENV,
@@ -165,11 +166,13 @@ def _make_mock_client(calls: list[dict[str, Any]]) -> SafariClient:
                 "url": "https://example.com/",
             }
         if action == "run_js":
+            wid = payload.get("window_id") or 101
+            tidx = payload.get("tab_index") or 1
             code = payload["code"]
             if code == "1 + 1":
                 return {
-                    "window_id": payload["window_id"],
-                    "tab_index": payload["tab_index"],
+                    "window_id": wid,
+                    "tab_index": tidx,
                     "title": "Example",
                     "url": "https://example.com/",
                     "result": 2,
@@ -197,16 +200,16 @@ def _make_mock_client(calls: list[dict[str, Any]]) -> SafariClient:
                     },
                 }
                 return {
-                    "window_id": payload["window_id"],
-                    "tab_index": payload["tab_index"],
+                    "window_id": wid,
+                    "tab_index": tidx,
                     "title": "Example",
                     "url": "https://example.com/",
                     "result": json.dumps(dom_resp),
                 }
             if 'dispatch("get_element"' in code:
                 return {
-                    "window_id": payload["window_id"],
-                    "tab_index": payload["tab_index"],
+                    "window_id": wid,
+                    "tab_index": tidx,
                     "title": "Example",
                     "url": "https://example.com/",
                     "result": json.dumps(
@@ -225,8 +228,8 @@ def _make_mock_client(calls: list[dict[str, Any]]) -> SafariClient:
                 }
             if 'dispatch("wait_check"' in code:
                 return {
-                    "window_id": payload["window_id"],
-                    "tab_index": payload["tab_index"],
+                    "window_id": wid,
+                    "tab_index": tidx,
                     "title": "Example",
                     "url": "https://example.com/",
                     "result": json.dumps(
@@ -243,8 +246,8 @@ def _make_mock_client(calls: list[dict[str, Any]]) -> SafariClient:
                 }
             if 'dispatch("viewport_metrics"' in code:
                 return {
-                    "window_id": payload["window_id"],
-                    "tab_index": payload["tab_index"],
+                    "window_id": wid,
+                    "tab_index": tidx,
                     "title": "Example",
                     "url": "https://example.com/",
                     "result": json.dumps(
@@ -262,8 +265,8 @@ def _make_mock_client(calls: list[dict[str, Any]]) -> SafariClient:
                 }
             if "__safariCli.dispatch(" in code:
                 return {
-                    "window_id": payload["window_id"],
-                    "tab_index": payload["tab_index"],
+                    "window_id": wid,
+                    "tab_index": tidx,
                     "title": "Example",
                     "url": "https://example.com/",
                     "result": json.dumps({"ok": True, "data": {"ok": True, "handled": True}}),
@@ -271,8 +274,8 @@ def _make_mock_client(calls: list[dict[str, Any]]) -> SafariClient:
             # Direct eval_js wrapper
             if "return_array" in code:
                 return {
-                    "window_id": payload["window_id"],
-                    "tab_index": payload["tab_index"],
+                    "window_id": wid,
+                    "tab_index": tidx,
                     "title": "Example",
                     "url": "https://example.com/",
                     "result": json.dumps(
@@ -281,15 +284,15 @@ def _make_mock_client(calls: list[dict[str, Any]]) -> SafariClient:
                 }
             if "return_undef" in code:
                 return {
-                    "window_id": payload["window_id"],
-                    "tab_index": payload["tab_index"],
+                    "window_id": wid,
+                    "tab_index": tidx,
                     "title": "Example",
                     "url": "https://example.com/",
                     "result": json.dumps({"ok": True, "isUndefined": True, "data": None}),
                 }
             return {
-                "window_id": payload["window_id"],
-                "tab_index": payload["tab_index"],
+                "window_id": wid,
+                "tab_index": tidx,
                 "title": "Example",
                 "url": "https://example.com/",
                 "result": json.dumps({"ok": True, "isUndefined": False, "data": "Example Title"}),
@@ -406,6 +409,14 @@ def test_status_tabs_open_focus_close_and_window(monkeypatch: pytest.MonkeyPatch
     tabs_txt = runner.invoke(app, ["tabs", "--text"])
     assert tabs_txt.exit_code == 0
     assert "Window 101 [frontmost]" in tabs_txt.stdout
+
+    tabs_win = runner.invoke(app, ["tabs", "-w", "101"])
+    assert tabs_win.exit_code == 0
+    assert [w["window_id"] for w in json.loads(tabs_win.stdout)["windows"]] == [101]
+
+    tabs_other = runner.invoke(app, ["tabs", "-w", "999"])
+    assert tabs_other.exit_code == 0
+    assert json.loads(tabs_other.stdout)["windows"] == []
 
     # Dry-run close-tabs does not invoke bridge close_tabs
     dry = runner.invoke(app, ["close-tabs", "--domain", "docs.example.com", "--dry-run"])
@@ -603,7 +614,7 @@ def test_semantic_exit_codes_and_structured_errors(monkeypatch: pytest.MonkeyPat
     assert json.loads(r_blk.stderr)["error"]["code"] == "blocked_domain"
     monkeypatch.delenv(BLOCKED_DOMAINS_ENV)
 
-    # Exit 3: not found + --text error format
+    # Exit 3: not found + --text error format + distinct tab vs ref hints
     async def fail_not_found(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         raise SafariNotFoundError("Element ref 'e99' not found.")
 
@@ -611,6 +622,27 @@ def test_semantic_exit_codes_and_structured_errors(monkeypatch: pytest.MonkeyPat
     r_nf = runner.invoke(app, ["click", "e99", "--text"])
     assert r_nf.exit_code == EXIT_NOT_FOUND
     assert "error[not_found]:" in r_nf.stderr
+    assert "safari snap --text" in r_nf.stderr
+
+    async def fail_tab_shifted(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        raise SafariNotFoundError("Tab index 3 out of range (1..2) in window 484.")
+
+    monkeypatch.setattr(cli_mod, "_create_client", lambda: SafariClient(runner=fail_tab_shifted))
+    r_tab_nf = runner.invoke(app, ["wait", "-w", "484", "-t", "3", "--load"])
+    assert r_tab_nf.exit_code == EXIT_NOT_FOUND
+    tab_err = json.loads(r_tab_nf.stderr)["error"]
+    assert "safari tabs --text" in tab_err["hint"]
+    assert "safari snap --text" not in tab_err["hint"]
+
+    # On-demand SAFARI_DEBUG_TIMING=1 logs to stderr without polluting stdout JSON
+    monkeypatch.setattr(cli_mod, "_create_client", lambda: _make_mock_client(calls))
+    monkeypatch.setenv(DEBUG_TIMING_ENV, "1")
+    r_timed = runner.invoke(app, ["eval", "document.title"])
+    assert r_timed.exit_code == 0
+    assert json.loads(r_timed.stdout)["result"] == "Example Title"
+    assert "[safari timing] action=run_js" in r_timed.stderr
+    assert "bridge_calls=1 ok=true" in r_timed.stderr
+    monkeypatch.delenv(DEBUG_TIMING_ENV)
 
     # Exit 4: macOS permission denied
     async def fail_perm(payload: dict[str, Any], timeout: float) -> dict[str, Any]:

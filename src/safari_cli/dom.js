@@ -6,7 +6,7 @@
 // https://github.com/gridness/kplnc/blob/main/LICENSE.
 
 (() => {
-  const ENGINE_VERSION = 3;
+  const ENGINE_VERSION = 4;
   if (window.__safariCli && window.__safariCli.version === ENGINE_VERSION) {
     return;
   }
@@ -1843,8 +1843,16 @@
           entry.durationMs = Date.now() - started;
           try {
             const cap = dbg.maxBodyChars ?? 4000;
-            if (cap > 0 && (!this.responseType || this.responseType === "text")) {
-              entry.responseSnippet = cleanText(this.responseText || "", cap);
+            if (cap > 0) {
+              if (!this.responseType || this.responseType === "text") {
+                entry.responseSnippet = cleanText(this.responseText || "", cap);
+              } else if (
+                this.responseType === "json" &&
+                this.response !== null &&
+                this.response !== undefined
+              ) {
+                entry.responseSnippet = cleanText(JSON.stringify(this.response), cap);
+              }
             }
           } catch (_) {
             // ignore

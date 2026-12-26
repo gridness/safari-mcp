@@ -67,7 +67,7 @@ All page commands accept `-w`/`--window` and `-t`/`--tab` (falling back to `SAFA
 | Command | Purpose |
 | :--- | :--- |
 | `safari status` | Check Safari state, Automation / Apple Events JS readiness, active guardrails, and installed skill sync |
-| `safari tabs [--query Q] [--domain D]` | List open Safari windows & tabs with optional filtering |
+| `safari tabs [-w ID] [--query Q] [--domain D]` | List open Safari windows & tabs with optional filtering |
 | `safari open [URL] [--new-window] [--no-activate]` | Open a tab or window (`--no-activate` keeps it in the background without stealing focus) |
 | `safari focus [-w ID] [-t IDX] [--no-front]` | Switch active tab (`--no-front` unthrottles a background tab without raising its window or Safari) |
 | `safari close` / `safari close-tabs [--dry-run]` | Close one tab or preview/batch-close tabs by `--query`, `--domain`, or `-w` |
@@ -111,6 +111,7 @@ All page commands accept `-w`/`--window` and `-t`/`--tab` (falling back to `SAFA
 - **`SAFARI_ALLOW_EVAL_JS`**: set to `false` (`0`, `no`, `off`) to disable `eval` and `wait --js`.
 - **`SAFARI_MAX_UPLOAD_MB`** / **`SAFARI_MAX_DOWNLOAD_MB`**: transfer size limits (defaults: `25` MB upload, `50` MB download).
 - **`SAFARI_WINDOW_ID`** / **`SAFARI_TAB_INDEX`**: optional ambient default window and tab index when `-w` / `-t` flags are omitted.
+- **`SAFARI_DEBUG_TIMING`**: set to `1` (`true`) to log per-bridge-call `osascript` timing and totals to `stderr` without affecting `stdout` JSON.
 - Sensitive fields (`<input type="password">`, `autocomplete="cc-number"`/`cc-csc`/`one-time-code`, and common CVV/SSN/OTP/token field names) are automatically masked as `••••` in `snap`, `fill`, `fill-form`, and `get`.
 
 > **Security note:** Environment-variable guardrails protect against accidental agent navigation/mutations in your shell environment, whereas an unrestricted shell agent could override env vars. macOS Screen Time rules live outside env vars in `/Library/Managed Preferences`.
@@ -127,7 +128,7 @@ All page commands accept `-w`/`--window` and `-t`/`--tab` (falling back to `SAFA
 ```bash
 just sync
 just install-hooks  # enable .githooks/pre-commit
-just check          # JS syntax, ruff lint/format, ty typecheck, pytest
+just check          # JS syntax, lockfile, ruff lint/format, ty typecheck, pytest
 just fmt            # format with ruff
 just build          # build wheel & sdist
 ```

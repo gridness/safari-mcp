@@ -289,6 +289,26 @@ for (const el of [
   body.appendChild(el);
 }
 
+class FakeXHR {
+  constructor() {
+    this.status = 200;
+    this.responseType = "";
+    this.responseText = "";
+    this.response = null;
+    this._listeners = [];
+  }
+  addEventListener(type, fn) {
+    if (type === "loadend") this._listeners.push(fn);
+  }
+  open(method, url) {
+    this._method = method;
+    this._url = url;
+  }
+  send() {
+    for (const fn of this._listeners) fn();
+  }
+}
+
 const listeners = {};
 const win = {
   innerWidth: 1000,
@@ -339,6 +359,7 @@ const win = {
   },
   DataTransfer: FakeDataTransfer,
   File: FakeFile,
+  XMLHttpRequest: FakeXHR,
   HTMLInputElement: { prototype: {} },
   HTMLTextAreaElement: { prototype: {} },
   alert: () => {
@@ -510,6 +531,18 @@ assert.strictEqual(doc.getElementById("__safari_cli_som_overlay"), null);
   const netUpdated = dispatch("devtools", { action: "network" });
   assert.strictEqual(netUpdated.data.hookedCount, 2);
   assert.strictEqual(netUpdated.data.hookedEntries[1].responseSnippet, null);
+
+  // XHR responseType="json" captures serialized JSON body
+  dispatch("devtools", { action: "start", maxBodyChars: 500, urlFilter: "/xhr/" });
+  const xhr = new win.XMLHttpRequest();
+  xhr.responseType = "json";
+  xhr.response = { items: [1, 2, 3], ok: true };
+  xhr.open("GET", "https://app.example.com/xhr/cart");
+  xhr.send();
+  const netXhr = dispatch("devtools", { action: "network", urlFilter: "/xhr/" });
+  assert.strictEqual(netXhr.data.hookedCount, 1);
+  assert.strictEqual(netXhr.data.hookedEntries[0].kind, "xhr");
+  assert.strictEqual(netXhr.data.hookedEntries[0].responseSnippet, '{"items":[1,2,3],"ok":true}');
   dispatch("devtools", { action: "stop" });
 
   // 12. Storage (local + cookie)

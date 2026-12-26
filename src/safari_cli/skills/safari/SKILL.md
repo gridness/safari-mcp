@@ -21,8 +21,8 @@ AI-first CLI for controlling live, logged-in macOS Safari via JXA (`osascript`) 
 
 | Goal | Command |
 | :--- | :--- |
-| List open windows and tabs (optional filter) | `safari tabs [--query Q] [--domain D]` |
-| Open a background tab or dedicated window (omit `--no-activate` to show user) | `safari open [URL] --no-activate [--new-window]` |
+| List open windows and tabs (optional filter) | `safari tabs [-w ID] [--query Q] [--domain D]` |
+| Open a URL for the user (foreground) or background tab/window | `safari open [URL] [--no-activate] [--new-window]` |
 | Switch active tab (or unthrottle background SPA tab silently) | `safari focus [-w ID] [-t IDX] [--no-front]` |
 | Navigate or go back/forward/reload | `safari nav [URL] [--back\|--forward\|--reload]` |
 | Wait for SPA text, selector, min text length, URL, load, or JS predicate | `safari wait [--has-text S] [--selector CSS] [--min-text N] [--url-contains S] [--js EXPR] [--load]` |
@@ -42,10 +42,10 @@ AI-first CLI for controlling live, logged-in macOS Safari via JXA (`osascript`) 
 
 ## Operational Rules
 
-1. **Stay in the background, reuse tabs, and clean up:** start directly with `safari tabs` or `safari open` (reserve `safari status --text` for setup or exit `4` diagnostics). When Safari already has a window, open a background tab (`safari open URL --no-activate`) and target it via `-w WID -t TID` (or `SAFARI_WINDOW_ID`/`SAFARI_TAB_INDEX`). Use `--new-window --no-activate` only when Safari has 0 windows or you need multi-tab isolation. Reuse that same tab across follow-up turns, and close a known agent tab directly with `safari close -w WID -t TID` when done. Reserve `close-tabs --dry-run` for inspecting unknown matches before deciding.
+1. **Direct open for the user; background + reuse for automation:** start directly with `safari tabs` or `safari open` (reserve `safari status --text` for setup or exit `4` diagnostics). When the user only asks to open a URL to view, run `safari open URL` once (brings Safari to front; skip `tabs` and `wait`). For background automation when Safari already has a window, open a background tab (`safari open URL --no-activate`) and target it via `-w WID -t TID` (or `SAFARI_WINDOW_ID`/`SAFARI_TAB_INDEX`). Use `--new-window --no-activate` only when Safari has 0 windows or you need multi-tab isolation. Reuse that same tab across follow-up turns, and close a known agent tab directly with `safari close -w WID -t TID` when done. Reserve `close-tabs --dry-run` for inspecting unknown matches before deciding.
 2. **Wait for SPA hydration, and unthrottle silently:** on SPAs, wait for rendered content (`safari wait --min-text 50`, `--selector`, or `--has-text`) instead of bare `--load` or shell `sleep`. On exit `5` (`wait` timeout) or empty SPA results, activate the tab inside its window without raising it or stealing focus (`safari focus -w ID -t N --no-front`) before retrying.
 3. **Use `eval -r -` with bounded output and explicit `return`:** pass multiline JS via stdin (`safari eval -r - <<'JS'`), project/cap fields in JS or pipe into `jq` so stdout stays compact (<4 KB), and include an explicit `return` (or an IIFE) for multi-statement scripts—an `undefined` result prints empty stdout and warns on stderr.
-4. **Refresh refs after DOM changes:** `e1`/`e2` refs live in the page DOM and go stale after navigation or re-renders. On exit `3`, re-run `safari snap --text` (scoped with `--selector`, `--viewport`, or `--query`).
+4. **Refresh tabs or refs on exit `3`:** tab indexes shift when tabs open or close—on a missing tab/window, re-run `safari tabs --text`. `e1`/`e2` refs live in the page DOM and go stale after navigation or re-renders—re-run `safari snap --text` (scoped with `--selector`, `--viewport`, or `--query`).
 5. **Respect exit `4` immediately:** exit `4` means macOS Automation, Allow JavaScript from Apple Events, Screen Recording, Screen Time, domain policy, or read-only mode blocked the call. Stop and tell the user which permission or rule blocked it.
 6. **Prevent native sheet hangs:** run `safari dialog install` before clicking anything that triggers `alert`/`confirm`/`prompt`. Cross-origin iframes (payment/OAuth frames) appear in `snap` output and are inaccessible via JXA.
 7. **Visual checks on demand:** `safari shot` saves an image file and prints `{path, width, height, bytes}`; inspect the file only when visual verification is required (`--annotate` overlays temporary `[e1]` Set-of-Mark badges).
@@ -53,13 +53,16 @@ AI-first CLI for controlling live, logged-in macOS Safari via JXA (`osascript`) 
 ## Recipes
 
 ```sh
-# 1. Work silently in a background tab and wait for SPA hydration
+# 1. Open a URL for the user to view (foreground, 1 call)
+safari open https://example.com
+
+# 2. Work silently in a background tab and wait for SPA hydration
 read -r WID TID < <(safari open https://example.com --no-activate | jq -r '"\(.window_id) \(.tab_index)"')
 safari wait -w "$WID" -t "$TID" --load --min-text 50 && safari snap -w "$WID" -t "$TID" --text --viewport
 # Reuse ($WID, $TID) across follow-up turns; close directly when done:
 safari close -w "$WID" -t "$TID"
 
-# 2. Extract structured JSON from a page and filter in-shell (explicit return for multi-statement JS)
+# 3. Extract structured JSON from a page and filter in-shell (explicit return for multi-statement JS)
 safari eval -w "$WID" -t "$TID" -r - <<'JS' | jq 'sort_by(.price) | .[:5]'
 const cards = Array.from(document.querySelectorAll('.product-card'));
 return cards.map((el) => ({
@@ -68,7 +71,7 @@ return cards.map((el) => ({
 }));
 JS
 
-# 3. Batch-fill a form via stdin and submit
+# 4. Batch-fill a form via stdin and submit
 safari fill-form - --submit-ref e9 <<'JSON'
 [
   {"ref": "e2", "value": "alice@example.com"},
@@ -77,7 +80,7 @@ safari fill-form - --submit-ref e9 <<'JSON'
 ]
 JSON
 
-# 4. Annotated viewport screenshot for visual inspection
+# 5. Annotated viewport screenshot for visual inspection
 SHOT="$(safari shot --target viewport --annotate | jq -r .path)"
 echo "$SHOT"
 ```

@@ -99,6 +99,7 @@ function runBridge(payload, env) {
   const inputJson = JSON.stringify(payload);
   const safariActivations = [];
   const prevAppActivations = [];
+  const jsCalls = [];
 
   const prevAppObj = env.frontmostBundleId
     ? {
@@ -123,6 +124,11 @@ function runBridge(payload, env) {
     },
     windows() {
       return env.getWindows();
+    },
+    doJavaScript(code, opts) {
+      jsCalls.push({ code, tab: opts && opts.in });
+      if (env.onDoJavaScript) return env.onDoJavaScript(code, opts && opts.in);
+      return "ok";
     },
     Document(opts) {
       return {
@@ -182,6 +188,7 @@ function runBridge(payload, env) {
     safariActivations,
     prevAppActivations,
     delayCalls,
+    jsCalls,
   };
 }
 
@@ -214,7 +221,7 @@ let passed = 0;
   assert.equal(response.data.url, "https://lenta.com/basket/");
   assert.equal(delayCalls, 2);
   assert.equal(prevAppActivations.length, 0);
-  assert.equal(safariActivations.length, 0);
+  assert.equal(safariActivations.length, 1);
   passed++;
 }
 
@@ -350,6 +357,96 @@ let passed = 0;
   assert.equal(bgWin._tabWrites.length, 1);
   assert.deepEqual(bgWin._indexWrites, [1]);
   assert.equal(safariActivations.length, 1);
+  passed++;
+}
+
+// 8. open foreground tab in existing window (default activate=true) raises window & activates Safari
+{
+  const tab1 = makeTab(1, "YouTube", "https://youtube.com");
+  const existing = makeWindow(484, 2, [tab1]);
+
+  const { response, safariActivations, prevAppActivations } = runBridge(
+    { action: "open_tab", url: "https://example.com/", new_window: false, activate: true },
+    {
+      frontmostBundleId: "dev.herdr.app",
+      getWindows: () => [existing],
+    }
+  );
+  assert.equal(response.ok, true);
+  assert.equal(response.data.window_id, 484);
+  assert.equal(response.data.tab_index, 2);
+  assert.equal(existing._tabWrites.length, 1);
+  assert.deepEqual(existing._indexWrites, [1]);
+  assert.equal(safariActivations.length, 1);
+  assert.equal(prevAppActivations.length, 0);
+  passed++;
+}
+
+// 9. run_js enforces block/Screen Time/allowlist policy BEFORE calling safari.doJavaScript
+{
+  const blockedTab = makeTab(1, "Vault", "https://app.secret.bank/account");
+  const stBlockedTab = makeTab(2, "Forum Blocked", "https://forum.example:8443/blocked-section/thread/1?x=1");
+  const stAllowedTab = makeTab(3, "Forum Ok", "https://forum.example/general");
+  const aboutTab = makeTab(4, "Blank", "about:blank");
+  const win = makeWindow(484, 1, [blockedTab, stBlockedTab, stAllowedTab, aboutTab]);
+
+  const envPolicy = {
+    block_rules: [
+      { host: "secret.bank", path_prefix: "", source: "env", display: "secret.bank" },
+      {
+        host: "forum.example",
+        path_prefix: "/blocked-section",
+        source: "screen_time",
+        display: "forum.example/blocked-section",
+      },
+    ],
+    allow_rules: [],
+  };
+
+  const r1 = runBridge(
+    { action: "run_js", window_id: 484, tab_index: 1, code: "1+1", policy: envPolicy },
+    { getWindows: () => [win] }
+  );
+  assert.equal(r1.response.ok, false);
+  assert.equal(r1.response.code, "BLOCKED_DOMAIN");
+  assert.match(r1.response.error, /SAFARI_BLOCKED_DOMAINS/);
+  assert.equal(r1.jsCalls.length, 0);
+
+  const r2 = runBridge(
+    { action: "run_js", window_id: 484, tab_index: 2, code: "1+1", policy: envPolicy },
+    { getWindows: () => [win] }
+  );
+  assert.equal(r2.response.ok, false);
+  assert.equal(r2.response.code, "BLOCKED_DOMAIN");
+  assert.match(r2.response.error, /macOS Screen Time/);
+  assert.equal(r2.jsCalls.length, 0);
+
+  const r3 = runBridge(
+    { action: "run_js", window_id: 484, tab_index: 3, code: "1+1", policy: envPolicy },
+    { getWindows: () => [win] }
+  );
+  assert.equal(r3.response.ok, true);
+  assert.equal(r3.jsCalls.length, 1);
+
+  const allowPolicy = {
+    block_rules: [],
+    allow_rules: [{ host: "docs.python.org", path_prefix: "", source: "allowlist", display: "docs.python.org" }],
+  };
+  const r4 = runBridge(
+    { action: "run_js", window_id: 484, tab_index: 3, code: "1+1", policy: allowPolicy },
+    { getWindows: () => [win] }
+  );
+  assert.equal(r4.response.ok, false);
+  assert.equal(r4.response.code, "BLOCKED_DOMAIN");
+  assert.match(r4.response.error, /SAFARI_ALLOWED_DOMAINS/);
+  assert.equal(r4.jsCalls.length, 0);
+
+  const r5 = runBridge(
+    { action: "run_js", window_id: 484, tab_index: 4, code: "1+1", policy: allowPolicy },
+    { getWindows: () => [win] }
+  );
+  assert.equal(r5.response.ok, true);
+  assert.equal(r5.jsCalls.length, 1);
   passed++;
 }
 

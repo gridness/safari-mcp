@@ -30,6 +30,7 @@ MAX_UPLOAD_MB_ENV = "SAFARI_MAX_UPLOAD_MB"
 MAX_DOWNLOAD_MB_ENV = "SAFARI_MAX_DOWNLOAD_MB"
 WINDOW_ID_ENV = "SAFARI_WINDOW_ID"
 TAB_INDEX_ENV = "SAFARI_TAB_INDEX"
+DEBUG_TIMING_ENV = "SAFARI_DEBUG_TIMING"
 
 _FALSY_VALUES = frozenset({"0", "false", "no", "off"})
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -379,6 +380,38 @@ def is_eval_js_allowed(env: Mapping[str, str] | None = None) -> bool:
     source = os.environ if env is None else env
     raw = source.get(ALLOW_EVAL_JS_ENV, "true").strip().lower()
     return raw not in _FALSY_VALUES
+
+
+def is_debug_timing(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when SAFARI_DEBUG_TIMING is enabled for stderr timing logs."""
+    source = os.environ if env is None else env
+    raw = source.get(DEBUG_TIMING_ENV, "").strip().lower()
+    return raw in _TRUTHY_VALUES
+
+
+def serialize_url_policy(
+    env: Mapping[str, str] | None = None,
+) -> dict[str, list[dict[str, str]]]:
+    """Serialize active block/allow rules for inline enforcement in bridge.js."""
+    block_rules = [
+        {
+            "host": r.host,
+            "path_prefix": r.path_prefix,
+            "source": r.source,
+            "display": r.display,
+        }
+        for r in get_block_rules(env)
+    ]
+    allow_rules = [
+        {
+            "host": r.host,
+            "path_prefix": r.path_prefix,
+            "source": r.source,
+            "display": r.display,
+        }
+        for r in get_allow_rules(env)
+    ]
+    return {"block_rules": block_rules, "allow_rules": allow_rules}
 
 
 def policy_summary(env: Mapping[str, str] | None = None) -> dict[str, object]:

@@ -103,11 +103,29 @@ def classify_error(exc: Exception) -> ClassifiedError:
             message=msg,
         )
     if isinstance(exc, SafariNotFoundError):
+        lower = msg.lower()
+        if any(
+            tok in lower
+            for tok in (
+                "tab index",
+                "safari window ",
+                "no open browser windows",
+                "safari is not running",
+            )
+        ):
+            not_found_hint = (
+                "Tab indexes shift when tabs open or close; "
+                "run `safari tabs --text` to check current window_id and tab_index."
+            )
+        elif "file not found" in lower:
+            not_found_hint = "Check that the local file path exists."
+        else:
+            not_found_hint = "Run `safari snap --text` to refresh element refs after DOM changes."
         return ClassifiedError(
             exit_code=EXIT_NOT_FOUND,
             code="not_found",
             message=msg,
-            hint="Run `safari snap --text` to refresh refs or `safari tabs` to inspect windows.",
+            hint=not_found_hint,
         )
     if isinstance(exc, SafariTimeoutError):
         return ClassifiedError(

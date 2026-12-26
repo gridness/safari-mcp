@@ -5,6 +5,7 @@ node --check src/safari_cli/bridge.js
 node --check src/safari_cli/dom.js
 node --check tests/bridge_harness.js
 node --check tests/dom_harness.js
+uv lock --check
 uv run ruff check .
 uv run ruff format --check .
 uv run ty check

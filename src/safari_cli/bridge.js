@@ -59,6 +59,98 @@ ObjC.import("AppKit");
     return err;
   }
 
+  function parseUrlHostPath(rawUrl) {
+    const s = String(rawUrl || "").trim();
+    const schemeIdx = s.indexOf("://");
+    if (!s || schemeIdx === -1) {
+      return { hostname: "", path: "/" };
+    }
+    const rest = s.slice(schemeIdx + 3);
+    const pathStart = rest.search(/[/?#]/);
+    let authority = pathStart === -1 ? rest : rest.slice(0, pathStart);
+    let pathPart = pathStart === -1 ? "/" : rest.slice(pathStart);
+    const qIdx = pathPart.search(/[?#]/);
+    if (qIdx !== -1) {
+      pathPart = pathPart.slice(0, qIdx);
+    }
+    if (!pathPart) {
+      pathPart = "/";
+    }
+    const atIdx = authority.lastIndexOf("@");
+    if (atIdx !== -1) {
+      authority = authority.slice(atIdx + 1);
+    }
+    let host = authority;
+    if (host.startsWith("[")) {
+      const endBracket = host.indexOf("]");
+      host = endBracket !== -1 ? host.slice(1, endBracket) : host;
+    } else {
+      const colonIdx = host.indexOf(":");
+      if (colonIdx !== -1) {
+        host = host.slice(0, colonIdx);
+      }
+    }
+    return {
+      hostname: host.toLowerCase().replace(/\.+$/, ""),
+      path: pathPart.toLowerCase(),
+    };
+  }
+
+  function ruleMatchesUrl(rule, parsed) {
+    const host = String((rule && rule.host) || "").toLowerCase();
+    if (!parsed.hostname || !host) {
+      return false;
+    }
+    if (parsed.hostname !== host && !parsed.hostname.endsWith(`.${host}`)) {
+      return false;
+    }
+    const prefix = String((rule && rule.path_prefix) || "").toLowerCase();
+    if (!prefix) {
+      return true;
+    }
+    return parsed.path === prefix || parsed.path.startsWith(`${prefix}/`);
+  }
+
+  function assertUrlPolicy(url, policy) {
+    if (!policy) {
+      return;
+    }
+    const raw = String(url || "").trim();
+    if (!raw) {
+      return;
+    }
+    const parsed = parseUrlHostPath(raw);
+    const blockRules = Array.isArray(policy.block_rules) ? policy.block_rules : [];
+    for (let i = 0; i < blockRules.length; i++) {
+      const rule = blockRules[i];
+      if (ruleMatchesUrl(rule, parsed)) {
+        const display =
+          rule.display || (rule.path_prefix ? `${rule.host}${rule.path_prefix}` : rule.host);
+        if (rule.source === "screen_time") {
+          throw makeError(
+            "BLOCKED_DOMAIN",
+            `Access blocked by macOS Screen Time rule '${display}' for URL: ${raw}`
+          );
+        }
+        throw makeError(
+          "BLOCKED_DOMAIN",
+          `Access blocked by SAFARI_BLOCKED_DOMAINS rule '${display}' for URL: ${raw}`
+        );
+      }
+    }
+    const allowRules = Array.isArray(policy.allow_rules) ? policy.allow_rules : [];
+    if (allowRules.length > 0 && !raw.toLowerCase().startsWith("about:")) {
+      const allowed = allowRules.some((r) => ruleMatchesUrl(r, parsed));
+      if (!allowed) {
+        const detail = allowRules.map((r) => r.display || r.host).join(", ");
+        throw makeError(
+          "BLOCKED_DOMAIN",
+          `Access blocked: URL is not in SAFARI_ALLOWED_DOMAINS (${detail}): ${raw}`
+        );
+      }
+    }
+  }
+
   function getBrowserWindows(safari) {
     const windows = [];
     const allWindows = safari.windows();
@@ -239,6 +331,13 @@ ObjC.import("AppKit");
           }
         }
         restoreFrontmostApp(prevApp);
+      } else {
+        try {
+          createdWin.win.index = 1;
+        } catch (_) {
+          // Ignore Spaces z-order restrictions.
+        }
+        safari.activate();
       }
       const tab = safeCall(() => createdWin.win.currentTab(), createdWin.tabs[0]);
       return {
@@ -256,6 +355,12 @@ ObjC.import("AppKit");
     const created = updatedTabs[updatedTabs.length - 1];
     if (activate) {
       entry.win.currentTab = created;
+      try {
+        entry.win.index = 1;
+      } catch (_) {
+        // Some macOS Spaces configurations ignore direct window z-index writes.
+      }
+      safari.activate();
     }
     return {
       window_id: entry.id,
@@ -424,6 +529,7 @@ ObjC.import("AppKit");
   function runJs(safari, payload) {
     requireSafariRunning(safari);
     const target = resolveTab(safari, payload.window_id, payload.tab_index);
+    assertUrlPolicy(target.url, payload.policy);
     const raw = safari.doJavaScript(payload.code, { in: target.tab });
     return {
       window_id: target.window_id,
