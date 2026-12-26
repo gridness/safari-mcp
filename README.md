@@ -1,5 +1,6 @@
 # safari-cli
 
+[![PyPI](https://img.shields.io/pypi/v/safari-cli.svg)](https://pypi.org/project/safari-cli/)
 [![License: KPLNC-1.0](https://img.shields.io/badge/License-KPLNC--1.0-red.svg)](https://github.com/gridness/kplnc/blob/main/LICENSE)
 
 AI-first CLI for controlling your **live, logged-in macOS Safari** browser via JXA (`osascript`), an injected DOM engine, **Typer**, and **uv**.
@@ -24,15 +25,15 @@ No Xcode, no browser extension signing, no background daemon (`0 MB` idle), zero
 
 Paste this into Antigravity, Claude Code, Codex, or any coding agent:
 
-> Install the `safari` CLI and its bundled Agent Skill from https://github.com/gridness/safari-cli (`uv tool install git+https://github.com/gridness/safari-cli && safari skill install --text`), verify with `safari status --text`, and walk me through enabling Safari's "Allow JavaScript from Apple Events" or macOS Automation permission if needed.
+> Install the `safari` CLI and its bundled Agent Skill (`uv tool install safari-cli && safari skill install --text`), verify with `safari status --text`, and walk me through enabling Safari's "Allow JavaScript from Apple Events" or macOS Automation permission if needed.
 
 ### Manual (`uv`)
 
 Requires macOS with Safari and [`uv`](https://docs.astral.sh/uv/) (`brew install uv`, Python 3.11+).
 
 ```bash
-# 1. Install the CLI
-uv tool install git+https://github.com/gridness/safari-cli
+# 1. Install the CLI (or from main: uv tool install git+https://github.com/gridness/safari-cli)
+uv tool install safari-cli
 
 # 2. Install the bundled Agent Skill (~/.agents/skills/safari; or --target claude|codex|all)
 safari skill install --text
@@ -132,4 +133,4 @@ just build   # build wheel & sdist
 
 ## License
 
-Licensed under the [King Public License No Claude Version 1.0 (`KPLNC-1.0`)](LICENSE).
+Licensed under the [King Public License No Claude Version 1.0 (`KPLNC-1.0`)](https://github.com/gridness/safari-cli/blob/main/LICENSE).
