@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/gridness/safari-cli/compare/v0.2.2...v0.2.3) (2026-12-26)
+
+
+### Features
+
+* inline run_js policy check (1 osascript), raise Safari on open, add tabs -w, debug timing, and XHR JSON capture ([e26f850](https://github.com/gridness/safari-cli/commit/e26f850105dee81294a795a95a66b39d40570622))
+
 ## [0.2.2](https://github.com/gridness/safari-cli/compare/v0.2.1...v0.2.2) (2026-12-26)
 
 
