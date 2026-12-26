@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4](https://github.com/gridness/safari-cli/compare/v0.2.3...v0.2.4) (2026-12-26)
+
+
+### Features
+
+* speed up JXA bridge, add wait/eval --focus, fix nav race, and tighten tests ([d22756a](https://github.com/gridness/safari-cli/commit/d22756a7018c5f854c3a4a462096aa3b3dffec94))
+
 ## [0.2.3](https://github.com/gridness/safari-cli/compare/v0.2.2...v0.2.3) (2026-12-26)
 
 

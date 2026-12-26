@@ -3,7 +3,7 @@ name: safari
 description: Control live, logged-in macOS Safari via `safari` CLI: manage tabs, read DOM snapshots or Reader Markdown, automate forms/uploads, wait for SPAs, run JS, capture screenshots, inspect devtools/storage/dialogs, or download auth-gated URLs.
 compatibility: macOS with Safari and the `safari` CLI installed (`uv tool install safari-cli`).
 metadata:
-  version: "0.2.3" # x-release-please-version
+  version: "0.2.4" # x-release-please-version
 ---
 
 # safari CLI
