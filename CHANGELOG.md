@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.5](https://github.com/gridness/safari-cli/compare/v0.2.4...v0.2.5) (2026-12-26)
+
+
+### Documentation
+
+* document Conventional Commits and breaking-change rules in AGENTS.md ([ce9b077](https://github.com/gridness/safari-cli/commit/ce9b07703ec8327ef115aeb6f308d3e79f59650e))
+
 ## [0.2.4](https://github.com/gridness/safari-cli/compare/v0.2.3...v0.2.4) (2026-12-26)
 
 
