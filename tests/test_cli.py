@@ -403,11 +403,19 @@ def test_status_tabs_open_focus_close_and_window(monkeypatch: pytest.MonkeyPatch
     assert focus_call["tab_index"] == 3
     assert focus_call["bring_to_front"] is False
 
-    opened = runner.invoke(app, ["open", "https://example.org", "--new-window"])
+    opened = runner.invoke(app, ["open", "https://example.org", "--new-window", "--no-activate"])
     assert opened.exit_code == 0
     open_call = [c for c in calls if c["action"] == "open_tab"][-1]
     assert open_call["new_window"] is True
+    assert open_call["activate"] is False
     assert open_call["window_id"] is None
+
+    opened_bg = runner.invoke(app, ["open", "https://example.org/bg", "--no-activate"])
+    assert opened_bg.exit_code == 0
+    open_bg_call = [c for c in calls if c["action"] == "open_tab"][-1]
+    assert open_bg_call["new_window"] is False
+    assert open_bg_call["activate"] is False
+    assert open_bg_call["window_id"] == 777
 
     win_default = runner.invoke(app, ["window"])
     assert win_default.exit_code == 0
@@ -476,6 +484,8 @@ def test_snap_get_shot_eval_and_download(
     ev_undef = runner.invoke(app, ["eval", "-r", "return_undef"])
     assert ev_undef.exit_code == 0
     assert ev_undef.stdout == ""
+    assert "undefined" in ev_undef.stderr
+    assert "return" in ev_undef.stderr
 
     js_file = tmp_path / "probe.js"
     js_file.write_text("return_array", encoding="utf-8")

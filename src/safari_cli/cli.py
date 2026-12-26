@@ -204,7 +204,10 @@ def cmd_open(
     ] = False,
     no_activate: Annotated[
         bool,
-        typer.Option("--no-activate", help="Open tab in the background without switching to it."),
+        typer.Option(
+            "--no-activate",
+            help="Open tab or new window in the background without stealing focus.",
+        ),
     ] = False,
     text: TextOpt = False,
     pretty: PrettyOpt = False,
@@ -231,7 +234,10 @@ def cmd_focus(
         bool,
         typer.Option(
             "--no-front",
-            help="Switch active tab inside Safari without bringing Safari to the foreground.",
+            help=(
+                "Switch active tab inside the target window without raising it "
+                "or activating Safari."
+            ),
         ),
     ] = False,
     text: TextOpt = False,
@@ -784,6 +790,10 @@ def cmd_eval(
 
     if raw:
         if res.get("is_undefined"):
+            sys.stderr.write(
+                "warning: eval returned undefined "
+                "(multi-statement JS requires an explicit 'return' or an IIFE).\n"
+            )
             return
         emit(res.get("result"), pretty=pretty, raw=True)
         return

@@ -6,8 +6,34 @@
 // https://github.com/gridness/kplnc/blob/main/LICENSE.
 
 ObjC.import("Foundation");
+ObjC.import("AppKit");
 
 (() => {
+  function getFrontmostApp() {
+    try {
+      const ws = $.NSWorkspace.sharedWorkspace;
+      const app = ws ? ws.frontmostApplication : null;
+      if (!app) {
+        return null;
+      }
+      const bundleId = app.bundleIdentifier ? String(ObjC.unwrap(app.bundleIdentifier)) : "";
+      return { app, bundleId };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function restoreFrontmostApp(prev) {
+    if (!prev || !prev.app || prev.bundleId === "com.apple.Safari") {
+      return;
+    }
+    try {
+      const flag = Number($.NSApplicationActivateIgnoringOtherApps || 2);
+      prev.app.activateWithOptions(flag);
+    } catch (_) {
+      // Best-effort focus restoration when opening a background Safari window.
+    }
+  }
   function readStdinJson() {
     const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
     if (!data || Number(data.length) === 0) {
@@ -164,6 +190,7 @@ ObjC.import("Foundation");
     const url = payload.url || "about:blank";
     const activate = payload.activate !== false;
     const requestedWinId = payload.window_id;
+    const prevApp = !activate ? getFrontmostApp() : null;
 
     if (!safari.running()) {
       safari.launch();
@@ -171,23 +198,51 @@ ObjC.import("Foundation");
 
     const windows = getBrowserWindows(safari);
     if (windows.length === 0 || payload.new_window === true) {
+      const beforeIds = new Set(windows.map((w) => w.id));
+      const prevFrontWindowId = windows.length > 0 ? windows[0].id : null;
       const doc = safari.Document({ url });
       doc.make();
-      let opened = [];
+      let createdWin = null;
+      let currentWindows = [];
       for (let attempt = 0; attempt < 40; attempt++) {
-        opened = getBrowserWindows(safari);
-        if (opened.length > 0) {
+        currentWindows = getBrowserWindows(safari);
+        const newWindows = currentWindows.filter((w) => !beforeIds.has(w.id));
+        if (newWindows.length > 0) {
+          createdWin =
+            newWindows.find((w) =>
+              w.tabs.some((t) => String(safeCall(() => t.url(), "")) === url)
+            ) || newWindows[0];
           break;
         }
         delay(0.05);
       }
-      if (opened.length === 0) {
-        throw makeError("OPEN_FAILED", "Created Safari document, but no browser window appeared.");
+      if (!createdWin) {
+        throw makeError(
+          "OPEN_FAILED",
+          "Created Safari document, but no new browser window appeared."
+        );
       }
-      const winEntry = opened[0];
-      const tab = safeCall(() => winEntry.win.currentTab(), winEntry.tabs[0]);
+      if (!activate) {
+        if (prevFrontWindowId !== null) {
+          try {
+            createdWin.win.index = currentWindows.length;
+          } catch (_) {
+            // Ignore Spaces z-order restrictions.
+          }
+          const prevWin = currentWindows.find((w) => w.id === prevFrontWindowId);
+          if (prevWin) {
+            try {
+              prevWin.win.index = 1;
+            } catch (_) {
+              // Ignore Spaces z-order restrictions.
+            }
+          }
+        }
+        restoreFrontmostApp(prevApp);
+      }
+      const tab = safeCall(() => createdWin.win.currentTab(), createdWin.tabs[0]);
       return {
-        window_id: winEntry.id,
+        window_id: createdWin.id,
         tab_index: safeCall(() => Number(tab.index()), 1),
         title: String(safeCall(() => tab.name(), "")),
         url: String(safeCall(() => tab.url(), url)),
@@ -214,12 +269,12 @@ ObjC.import("Foundation");
     requireSafariRunning(safari);
     const target = resolveTab(safari, payload.window_id, payload.tab_index);
     target.win.currentTab = target.tab;
-    try {
-      target.win.index = 1;
-    } catch (_) {
-      // Some macOS Spaces configurations ignore direct window z-index writes.
-    }
     if (payload.bring_to_front !== false) {
+      try {
+        target.win.index = 1;
+      } catch (_) {
+        // Some macOS Spaces configurations ignore direct window z-index writes.
+      }
       safari.activate();
     }
     return {

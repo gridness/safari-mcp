@@ -67,8 +67,8 @@ All page commands accept `-w`/`--window` and `-t`/`--tab` (falling back to `SAFA
 | :--- | :--- |
 | `safari status` | Check Safari state, Automation / Apple Events JS readiness, and active guardrails |
 | `safari tabs [--query Q] [--domain D]` | List open Safari windows & tabs with optional filtering |
-| `safari open [URL] [--new-window] [--no-activate]` | Open a new tab or dedicated Safari window |
-| `safari focus [-w ID] [-t IDX] [--no-front]` | Switch active tab (`--no-front` unthrottles background SPA tabs silently) |
+| `safari open [URL] [--new-window] [--no-activate]` | Open a tab or window (`--no-activate` keeps it in the background without stealing focus) |
+| `safari focus [-w ID] [-t IDX] [--no-front]` | Switch active tab (`--no-front` unthrottles a background tab without raising its window or Safari) |
 | `safari close` / `safari close-tabs [--dry-run]` | Close one tab or preview/batch-close tabs by `--query`, `--domain`, or `-w` |
 | `safari window [get\|set] [--preset mobile\|tablet\|desktop]` | Inspect or resize/reposition a Safari window |
 | `safari nav [URL] [--back\|--forward\|--reload]` | Navigate or trigger history/reload (waits for load by default) |

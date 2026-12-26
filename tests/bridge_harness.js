@@ -1,0 +1,356 @@
+// This Source Code Form is subject to the terms of the King Public
+// License No Claude, v. 1.0 (KPLNC-1.0), including Exhibit B (No Claude
+// Exclusion and Reservation of Rights), and is "Incompatible With
+// Secondary Licenses" as defined therein. If a copy of KPLNC-1.0 was not
+// distributed with this file, You can obtain one at
+// https://github.com/gridness/kplnc/blob/main/LICENSE.
+
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const bridgePath = process.argv[2];
+if (!bridgePath) {
+  throw new Error("Usage: node bridge_harness.js <path/to/bridge.js>");
+}
+const bridgeSource = fs.readFileSync(bridgePath, "utf8");
+
+function makeTab(index, title, url) {
+  return {
+    _index: index,
+    _title: title,
+    _url: url,
+    index() {
+      return this._index;
+    },
+    name() {
+      return this._title;
+    },
+    url() {
+      return this._url;
+    },
+    close() {
+      this._closed = true;
+    },
+  };
+}
+
+function makeWindow(id, index, tabs, activeIdx = 0) {
+  let winIndex = index;
+  let curTab = tabs[activeIdx] || tabs[0];
+  const indexWrites = [];
+  const tabWrites = [];
+
+  const tabList = tabs.slice();
+  const win = {
+    _id: id,
+    _indexWrites: indexWrites,
+    _tabWrites: tabWrites,
+    id() {
+      return id;
+    },
+    index() {
+      return winIndex;
+    },
+    tabs() {
+      return tabList.slice();
+    },
+    currentTab() {
+      return curTab;
+    },
+  };
+
+  Object.defineProperty(win, "index", {
+    get() {
+      return () => winIndex;
+    },
+    set(val) {
+      indexWrites.push(val);
+      winIndex = val;
+    },
+  });
+
+  Object.defineProperty(win, "currentTab", {
+    get() {
+      return () => curTab;
+    },
+    set(val) {
+      tabWrites.push(val);
+      curTab = val;
+    },
+  });
+
+  // Support JXA `win.tabs.push(tab)` and `win.tabs()` both working on `win.tabs`.
+  function tabsProp() {
+    return tabList.slice();
+  }
+  tabsProp.push = function push(newTab) {
+    newTab._index = tabList.length + 1;
+    tabList.push(newTab);
+  };
+  win.tabs = tabsProp;
+
+  return win;
+}
+
+function runBridge(payload, env) {
+  const inputJson = JSON.stringify(payload);
+  const safariActivations = [];
+  const prevAppActivations = [];
+
+  const prevAppObj = env.frontmostBundleId
+    ? {
+        bundleIdentifier: env.frontmostBundleId,
+        activateWithOptions(flag) {
+          prevAppActivations.push(flag);
+        },
+      }
+    : null;
+
+  const safari = {
+    _running: env.running !== false,
+    running() {
+      return this._running;
+    },
+    launch() {
+      this._running = true;
+      if (env.onLaunch) env.onLaunch();
+    },
+    activate() {
+      safariActivations.push(true);
+    },
+    windows() {
+      return env.getWindows();
+    },
+    Document(opts) {
+      return {
+        make() {
+          if (env.onMakeDocument) env.onMakeDocument(opts.url);
+        },
+      };
+    },
+    Tab(opts) {
+      return makeTab(0, "", opts.url);
+    },
+  };
+
+  let delayCalls = 0;
+  const sandbox = {
+    ObjC: {
+      import() {},
+      unwrap(v) {
+        return v;
+      },
+    },
+    $: {
+      NSUTF8StringEncoding: 4,
+      NSApplicationActivateIgnoringOtherApps: 2,
+      NSFileHandle: {
+        fileHandleWithStandardInput: {
+          readDataToEndOfFile: { length: Buffer.byteLength(inputJson, "utf8"), raw: inputJson },
+        },
+      },
+      NSString: {
+        alloc: {
+          initWithDataEncoding(data) {
+            return data.raw;
+          },
+        },
+      },
+      NSWorkspace: {
+        sharedWorkspace: {
+          frontmostApplication: prevAppObj,
+        },
+      },
+    },
+    Application(name) {
+      assert.equal(name, "Safari");
+      return safari;
+    },
+    delay() {
+      delayCalls += 1;
+      if (env.onDelay) env.onDelay(delayCalls);
+    },
+  };
+
+  // bridge.js evaluates its top-level IIFE directly via vm.runInNewContext.
+  const raw = vm.runInNewContext(bridgeSource, sandbox, { filename: "bridge.js" });
+  return {
+    response: JSON.parse(raw),
+    safariActivations,
+    prevAppActivations,
+    delayCalls,
+  };
+}
+
+let passed = 0;
+
+// 1. open --new-window with existing window waits for NEW window_id (does not return old window)
+{
+  const existing = makeWindow(484, 1, [makeTab(1, "YouTube", "https://youtube.com")]);
+  const windows = [existing];
+  let madeUrl = null;
+
+  const { response, safariActivations, prevAppActivations, delayCalls } = runBridge(
+    { action: "open_tab", url: "https://lenta.com/basket/", new_window: true, activate: true },
+    {
+      frontmostBundleId: "dev.herdr.app",
+      getWindows: () => windows,
+      onMakeDocument(url) {
+        madeUrl = url;
+      },
+      onDelay(n) {
+        if (n === 2) {
+          existing._index = 2;
+          windows.unshift(makeWindow(577, 1, [makeTab(1, "Lenta", madeUrl)]));
+        }
+      },
+    }
+  );
+  assert.equal(response.ok, true);
+  assert.equal(response.data.window_id, 577);
+  assert.equal(response.data.url, "https://lenta.com/basket/");
+  assert.equal(delayCalls, 2);
+  assert.equal(prevAppActivations.length, 0);
+  assert.equal(safariActivations.length, 0);
+  passed++;
+}
+
+// 2. open --new-window --no-activate pushes new window behind & restores previous app
+{
+  const existing = makeWindow(484, 1, [makeTab(1, "YouTube", "https://youtube.com")]);
+  let created = null;
+  const windows = [existing];
+
+  const { response, safariActivations, prevAppActivations } = runBridge(
+    { action: "open_tab", url: "https://lenta.com/", new_window: true, activate: false },
+    {
+      frontmostBundleId: "dev.herdr.app",
+      getWindows: () => windows,
+      onMakeDocument(url) {
+        created = makeWindow(590, 1, [makeTab(1, "Lenta", url)]);
+        windows.unshift(created);
+      },
+    }
+  );
+  assert.equal(response.ok, true);
+  assert.equal(response.data.window_id, 590);
+  assert.deepEqual(created._indexWrites, [2]);
+  assert.deepEqual(existing._indexWrites, [1]);
+  assert.deepEqual(prevAppActivations, [2]);
+  assert.equal(safariActivations.length, 0);
+  passed++;
+}
+
+// 3. open --new-window --no-activate when Safari itself is frontmost restores user window without app reactivate
+{
+  const existing = makeWindow(484, 1, [makeTab(1, "YouTube", "https://youtube.com")]);
+  let created = null;
+  const windows = [existing];
+
+  const { response, prevAppActivations } = runBridge(
+    { action: "open_tab", url: "https://lenta.com/", new_window: true, activate: false },
+    {
+      frontmostBundleId: "com.apple.Safari",
+      getWindows: () => windows,
+      onMakeDocument(url) {
+        created = makeWindow(591, 1, [makeTab(1, "Lenta", url)]);
+        windows.unshift(created);
+      },
+    }
+  );
+  assert.equal(response.ok, true);
+  assert.equal(response.data.window_id, 591);
+  assert.deepEqual(created._indexWrites, [2]);
+  assert.deepEqual(existing._indexWrites, [1]);
+  assert.equal(prevAppActivations.length, 0);
+  passed++;
+}
+
+// 4. open background tab in existing window (--no-activate without --new-window)
+{
+  const tab1 = makeTab(1, "YouTube", "https://youtube.com");
+  const existing = makeWindow(484, 1, [tab1]);
+
+  const { response, safariActivations, prevAppActivations } = runBridge(
+    { action: "open_tab", url: "https://lenta.com/", new_window: false, activate: false },
+    {
+      frontmostBundleId: "dev.herdr.app",
+      getWindows: () => [existing],
+    }
+  );
+  assert.equal(response.ok, true);
+  assert.equal(response.data.window_id, 484);
+  assert.equal(response.data.tab_index, 2);
+  assert.equal(existing._tabWrites.length, 0);
+  assert.equal(existing._indexWrites.length, 0);
+  assert.equal(safariActivations.length, 0);
+  assert.equal(prevAppActivations.length, 0);
+  passed++;
+}
+
+// 5. cold launch (0 windows) matches URL when session restore adds multiple windows
+{
+  const windows = [];
+  const { response } = runBridge(
+    { action: "open_tab", url: "https://target.example/", new_window: false, activate: false },
+    {
+      running: false,
+      frontmostBundleId: "dev.herdr.app",
+      getWindows: () => windows,
+      onMakeDocument(url) {
+        windows.push(makeWindow(10, 1, [makeTab(1, "Old", "https://old.example/")]));
+        windows.push(makeWindow(11, 2, [makeTab(1, "New", url)]));
+      },
+    }
+  );
+  assert.equal(response.ok, true);
+  assert.equal(response.data.window_id, 11);
+  passed++;
+}
+
+// 6. focus --no-front switches tab silently without raising window or activating Safari
+{
+  const t1 = makeTab(1, "One", "https://one.example/");
+  const t2 = makeTab(2, "Two", "https://two.example/");
+  const bgWin = makeWindow(500, 2, [t1, t2], 0);
+  const frontWin = makeWindow(484, 1, [makeTab(1, "YouTube", "https://youtube.com")]);
+
+  const { response, safariActivations } = runBridge(
+    { action: "focus_tab", window_id: 500, tab_index: 2, bring_to_front: false },
+    {
+      getWindows: () => [frontWin, bgWin],
+    }
+  );
+  assert.equal(response.ok, true);
+  assert.equal(response.data.window_id, 500);
+  assert.equal(response.data.tab_index, 2);
+  assert.equal(bgWin._tabWrites.length, 1);
+  assert.equal(bgWin._indexWrites.length, 0);
+  assert.equal(safariActivations.length, 0);
+  passed++;
+}
+
+// 7. focus (default bring_to_front=true) raises window and activates Safari
+{
+  const t1 = makeTab(1, "One", "https://one.example/");
+  const t2 = makeTab(2, "Two", "https://two.example/");
+  const bgWin = makeWindow(500, 2, [t1, t2], 0);
+  const frontWin = makeWindow(484, 1, [makeTab(1, "YouTube", "https://youtube.com")]);
+
+  const { response, safariActivations } = runBridge(
+    { action: "focus_tab", window_id: 500, tab_index: 2, bring_to_front: true },
+    {
+      getWindows: () => [frontWin, bgWin],
+    }
+  );
+  assert.equal(response.ok, true);
+  assert.equal(bgWin._tabWrites.length, 1);
+  assert.deepEqual(bgWin._indexWrites, [1]);
+  assert.equal(safariActivations.length, 1);
+  passed++;
+}
+
+console.log(JSON.stringify({ ok: true, tests: passed }));
