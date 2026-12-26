@@ -3,7 +3,7 @@ name: safari
 description: Control the user's live, logged-in macOS Safari browser via the `safari` CLI: list/open/focus/close tabs, inspect compact DOM snapshots with `e1`/`e2` refs or Reader Markdown, click/fill/upload/drag forms, wait for SPA state, run sync/async JavaScript, capture viewport/element/full-page/Set-of-Mark screenshots, inspect console/network/storage/dialogs, or download auth-gated URLs.
 compatibility: macOS with Safari and the `safari` CLI installed (`uv tool install safari-cli`).
 metadata:
-  version: "0.2.0" # x-release-please-version
+  version: "0.2.1" # x-release-please-version
 ---
 
 # safari CLI

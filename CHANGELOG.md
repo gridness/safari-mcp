@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/gridness/safari-cli/compare/v0.2.0...v0.2.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* require Python &gt;=3.11.5 to drop vulnerable soupsieve 2.10 lockfile fork ([b032e31](https://github.com/gridness/safari-cli/commit/b032e31d00ba483dd2441366f6af0ae6446e931f))
+
 ## [0.2.0](https://github.com/gridness/safari-cli/compare/v0.1.2...v0.2.0) (2026-12-26)
 
 
