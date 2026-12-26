@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/gridness/safari-cli/compare/v0.2.1...v0.2.2) (2026-12-26)
+
+
+### Features
+
+* speed up eval/dom polling, add wait --min-text & devtools limits, surface skill sync, and tighten guardrails ([c8031f0](https://github.com/gridness/safari-cli/commit/c8031f06af6f5492f0c91a5a02e98b071ff5391f))
+
 ## [0.2.1](https://github.com/gridness/safari-cli/compare/v0.2.0...v0.2.1) (2026-12-26)
 
 
