@@ -131,6 +131,7 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     needs: build-and-publish
+    if: always() && !cancelled() && needs.build-and-publish.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
