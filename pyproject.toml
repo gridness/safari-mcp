@@ -5,7 +5,7 @@ description = "AI-first CLI for controlling live macOS Safari via JXA and Typer"
 readme = "README.md"
 license = "LicenseRef-KPLNC-1.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 authors = [
     { name = "gridness" },
 ]

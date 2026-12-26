@@ -29,7 +29,7 @@ Paste this into Antigravity, Claude Code, Codex, or any coding agent:
 
 ### Manual (`uv`)
 
-Requires macOS with Safari and [`uv`](https://docs.astral.sh/uv/) (`brew install uv`, Python 3.11+).
+Requires macOS with Safari and [`uv`](https://docs.astral.sh/uv/) (`brew install uv`, Python 3.11.5+).
 
 ```bash
 # 1. Install the CLI (or from main: uv tool install git+https://github.com/gridness/safari-cli)
