@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0](https://github.com/gridness/safari-cli/compare/v0.1.2...v0.2.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* migrate from FastMCP server to AI-first Typer CLI (safari)
+
+### Features
+
+* migrate from FastMCP server to AI-first Typer CLI (safari) ([923de0a](https://github.com/gridness/safari-cli/commit/923de0ae3916603a3fa0ccac3659b7267043c269))
+
+
+### Bug Fixes
+
+* fix background open/focus behavior, raw eval warning, and skill rules ([898e3b2](https://github.com/gridness/safari-cli/commit/898e3b2106668104242155693ee9ca92e98c95f3))
+
 ## [0.1.2](https://github.com/gridness/safari-mcp/compare/v0.1.1...v0.1.2) (2026-12-25)
 
 
