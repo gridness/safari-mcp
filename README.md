@@ -73,7 +73,7 @@ All page commands accept `-w`/`--window` and `-t`/`--tab` (falling back to `SAFA
 | `safari close` / `safari close-tabs [--dry-run]` | Close one tab or preview/batch-close tabs by `--query`, `--domain`, or `-w` |
 | `safari window [get\|set] [--preset mobile\|tablet\|desktop]` | Inspect or resize/reposition a Safari window |
 | `safari nav [URL] [--back\|--forward\|--reload]` | Navigate or trigger history/reload (waits for load by default) |
-| `safari wait [--has-text S] [--selector CSS] [--min-text N] [--js EXPR] [--load]` | Poll until text, selector, URL, JS predicate, min body text length, or load holds |
+| `safari wait [--focus] [--has-text S] [--selector CSS] [--min-text N] [--js EXPR] [--load]` | Poll until text, selector, URL, JS predicate, min body text length, or load holds (`--focus` unthrottles silently) |
 | `safari snap [-i] [--selector CSS] [--viewport] [--markdown\|--reader]` | Structured JSON snapshot (or compact `[e1]`/`[e2]` + Markdown with `--text`) |
 | `safari get [REF] [--selector CSS] [--html] [--table] [-r]` | Inspect element text, attributes, bounds, `outerHTML`, or extract `<table>` to JSON/CSV |
 | `safari click [REF] [--double] [--button left\|right\|middle]` | Scroll to and click an element (supports `--mod meta\|ctrl\|alt\|shift`) |
@@ -82,7 +82,7 @@ All page commands accept `-w`/`--window` and `-t`/`--tab` (falling back to `SAFA
 | `safari select \| press \| scroll \| hover \| check \| drag` | Direct interaction verbs (dropdowns, keys, scrolling, hover, checkboxes, sliders/drag) |
 | `safari upload PATH... [--ref REF] [--dropzone]` | Upload local file(s) via `DataTransfer` without opening an OS file picker |
 | `safari shot [OUT] [--target viewport\|element\|full_page] [--annotate]` | Capture screenshot to file (returns `{path, width, height, bytes}`) or `--stdout` |
-| `safari eval [CODE \| - \| --file PATH] [--await] [-r]` | Run sync or async/Promise JS (CSP-safe; `-r` prints bare result for `jq`) |
+| `safari eval [CODE \| - \| --file PATH] [--focus] [--await] [-r]` | Run sync or async/Promise JS (CSP-safe; `--focus` unthrottles silently; `-r` prints bare result for `jq`) |
 | `safari devtools start [--max-body N] [--url-filter S] \| stop \| console \| network \| clear` | Capture `console.*`, uncaught errors, `fetch`/`XHR` (configurable body cap & URL filter), and `Performance` timings |
 | `safari storage list\|get\|set\|remove\|clear local\|session\|cookie` | Inspect or edit `localStorage`, `sessionStorage`, and non-HttpOnly cookies |
 | `safari dialog install\|history\|clear\|restore` | Stub `alert`/`confirm`/`prompt` so native Safari sheets don't hang JS |
@@ -107,7 +107,7 @@ All page commands accept `-w`/`--window` and `-t`/`--tab` (falling back to `SAFA
 - **`SAFARI_BLOCKED_DOMAINS`**: additional comma/space-separated domains (merged with Screen Time rules, matches subdomains too, e.g. `chase.com` blocks `secure.chase.com`).
 - **`SAFARI_ALLOWED_DOMAINS`**: optional allowlist mode (comma/space-separated domains). When set, only matching domains (and `about:blank`) are accessible; blocklist & Screen Time rules still take precedence.
 - **`SAFARI_READ_ONLY`**: set to `true` (`1`, `yes`, `on`) to disable all browser/page mutations (`open`, `focus`, `close`, `close-tabs`, `nav`, `click`, `fill`, `fill-form`, `select`, `press`, `scroll`, `hover`, `check`, `drag`, `upload`, `eval`, `window set`, and storage/devtools/dialog writes).
-- **`SAFARI_REDACT_BLOCKED_TABS`**: set to `true` to replace blocked tab titles/URLs with `[Blocked]` in `tabs` and `close-tabs` output.
+- **`SAFARI_REDACT_BLOCKED_TABS`**: set to `true` to replace blocked tab titles/URLs with `[Blocked]` in `tabs`, `focus`, `close`, and `close-tabs` output.
 - **`SAFARI_ALLOW_EVAL_JS`**: set to `false` (`0`, `no`, `off`) to disable `eval` and `wait --js`.
 - **`SAFARI_MAX_UPLOAD_MB`** / **`SAFARI_MAX_DOWNLOAD_MB`**: transfer size limits (defaults: `25` MB upload, `50` MB download).
 - **`SAFARI_WINDOW_ID`** / **`SAFARI_TAB_INDEX`**: optional ambient default window and tab index when `-w` / `-t` flags are omitted.

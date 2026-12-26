@@ -368,6 +368,46 @@ def wrap_eval_js_async(code: str, job_id: str, *, as_expression: bool) -> str:
     )
 
 
+def wrap_lightweight_wait_check(args: dict[str, Any]) -> str:
+    """Build a compact wait_check JS snippet (no 75KB dom.js) for non-selector waits."""
+    args_json = json.dumps(args, ensure_ascii=False)
+    return (
+        "(() => {\n"
+        "  try {\n"
+        f"    const __a = {args_json};\n"
+        "    const readyState = document.readyState || '';\n"
+        "    const href = location.href || '';\n"
+        "    const title = document.title || '';\n"
+        "    const rawText = (document.body && document.body.innerText) || '';\n"
+        "    const pageText = rawText.toLowerCase();\n"
+        "    let ready = true;\n"
+        "    if (__a.load && readyState !== 'complete') ready = false;\n"
+        "    if (ready && __a.minText > 0 && rawText.trim().length < Number(__a.minText)) {\n"
+        "      ready = false;\n"
+        "    }\n"
+        "    if (ready && __a.urlContains) {\n"
+        "      if (!href.toLowerCase().includes(String(__a.urlContains).toLowerCase())) {\n"
+        "        ready = false;\n"
+        "      }\n"
+        "    }\n"
+        "    if (ready && __a.urlNotEqual && href === String(__a.urlNotEqual)) ready = false;\n"
+        "    if (ready && __a.text && !pageText.includes(String(__a.text).toLowerCase())) {\n"
+        "      ready = false;\n"
+        "    }\n"
+        "    if (ready && __a.textGone) {\n"
+        "      if (pageText.includes(String(__a.textGone).toLowerCase())) ready = false;\n"
+        "    }\n"
+        "    return JSON.stringify({ ok: true, data: { ready, readyState, url: href, title } });\n"
+        "  } catch (__err) {\n"
+        "    return JSON.stringify({\n"
+        "      ok: false,\n"
+        "      error: __err && __err.message ? String(__err.message) : String(__err),\n"
+        "    });\n"
+        "  }\n"
+        "})()"
+    )
+
+
 def wrap_poll_async_job(job_id: str) -> str:
     """Build JS snippet that reads (and cleans up once settled) a pending async job."""
     id_json = json.dumps(job_id)
@@ -672,6 +712,14 @@ class SafariClient:
         self._assert_url_allowed(info.get("url", ""))
         return info
 
+    def _redact_tab_meta(self, info: dict[str, Any]) -> dict[str, Any]:
+        if (
+            should_redact_blocked_tabs()
+            and check_url_restriction(str(info.get("url", ""))) is not None
+        ):
+            return {**info, "title": "[Blocked]", "url": ""}
+        return info
+
     async def _run_js(
         self,
         code: str,
@@ -679,17 +727,21 @@ class SafariClient:
         window_id: int | None,
         tab_index: int | None,
         timeout: float = 30.0,
+        focus: bool = False,
+        include_meta: bool = True,
     ) -> dict[str, Any]:
-        res = await self._call_bridge(
-            {
-                "action": "run_js",
-                "window_id": window_id,
-                "tab_index": tab_index,
-                "code": code,
-                "policy": serialize_url_policy(),
-            },
-            timeout,
-        )
+        payload: dict[str, Any] = {
+            "action": "run_js",
+            "window_id": window_id,
+            "tab_index": tab_index,
+            "code": code,
+            "policy": serialize_url_policy(),
+        }
+        if focus:
+            payload["focus"] = True
+        if not include_meta:
+            payload["include_meta"] = False
+        res = await self._call_bridge(payload, timeout)
         # Defense-in-depth for custom/mocked runners that ignore inline policy.
         self._assert_url_allowed(str(res.get("url", "")))
         return res
@@ -857,7 +909,7 @@ class SafariClient:
         bring_to_front: bool = True,
     ) -> dict[str, Any]:
         self._assert_writable("focus_tab")
-        return await self._call_bridge(
+        info = await self._call_bridge(
             {
                 "action": "focus_tab",
                 "window_id": window_id,
@@ -866,6 +918,7 @@ class SafariClient:
             },
             15.0,
         )
+        return self._redact_tab_meta(info)
 
     async def close_tab(
         self,
@@ -874,7 +927,7 @@ class SafariClient:
         tab_index: int | None = None,
     ) -> dict[str, Any]:
         self._assert_writable("close_tab")
-        return await self._call_bridge(
+        info = await self._call_bridge(
             {
                 "action": "close_tab",
                 "window_id": window_id,
@@ -882,6 +935,7 @@ class SafariClient:
             },
             15.0,
         )
+        return self._redact_tab_meta(info)
 
     async def close_tabs(
         self,
@@ -899,8 +953,26 @@ class SafariClient:
                 "Specify at least one filter for close_tabs: query, domain, or window_id."
             )
 
-        data = await self._call_bridge({"action": "list_tabs"}, 15.0)
         redact = should_redact_blocked_tabs()
+        if (
+            window_id is not None
+            and not query
+            and not domain
+            and not exclude_active
+            and not dry_run
+        ):
+            res = await self._call_bridge(
+                {"action": "close_tabs", "window_id": window_id},
+                20.0,
+            )
+            if redact:
+                for item in res.get("closed", []):
+                    if check_url_restriction(str(item.get("url", ""))) is not None:
+                        item["title"] = "[Blocked]"
+                        item["url"] = ""
+            return res
+
+        data = await self._call_bridge({"action": "list_tabs"}, 15.0)
         q_lower = query.strip().lower() if query else ""
         domain_rule = (
             BlockRule(host=normalize_domain(domain))
@@ -1011,6 +1083,8 @@ class SafariClient:
         window_id: int | None = None,
         tab_index: int | None = None,
         timeout: float = 30.0,
+        focus: bool = False,
+        include_meta: bool = True,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         tab_key = (
             (int(window_id), int(tab_index))
@@ -1023,6 +1097,7 @@ class SafariClient:
 
         res: dict[str, Any] | None = None
         envelope: dict[str, Any] | None = None
+        focused_already = False
 
         if tab_key is not None and tab_key in self._engine_tabs:
             fast_code = (
@@ -1035,7 +1110,10 @@ class SafariClient:
                 window_id=window_id,
                 tab_index=tab_index,
                 timeout=timeout,
+                focus=focus,
+                include_meta=include_meta,
             )
+            focused_already = focus
             fast_raw = fast_res.get("result")
             if isinstance(fast_raw, str) and fast_raw:
                 try:
@@ -1055,6 +1133,8 @@ class SafariClient:
                 window_id=window_id,
                 tab_index=tab_index,
                 timeout=timeout,
+                focus=focus and not focused_already,
+                include_meta=include_meta,
             )
             raw = res.get("result")
             if raw is None or raw == "":
@@ -1093,6 +1173,7 @@ class SafariClient:
                 "Provide exactly one of 'url' or 'action' ('back'|'forward'|'reload')."
             )
 
+        normalized: str | None = None
         if url is not None:
             normalized = normalize_navigation_url(url)
             self._assert_url_allowed(normalized)
@@ -1117,18 +1198,37 @@ class SafariClient:
         target_tab = info["tab_index"]
         self._engine_tabs.discard((int(target_win), int(target_tab)))
         if wait_until_loaded:
+            prev_url = str(info.get("previous_url") or "")
+            url_not_equal = (
+                prev_url
+                if (
+                    normalized is not None
+                    and prev_url
+                    and prev_url.rstrip("/") != normalized.rstrip("/")
+                )
+                else None
+            )
             await asyncio.sleep(0.15)
-            await self.wait(
+            wait_res = await self.wait(
                 load=True,
                 window_id=target_win,
                 tab_index=target_tab,
                 timeout_seconds=min(max(timeout_seconds, 1.0), 60.0),
                 ignore_transient_errors=True,
+                _url_not_equal=url_not_equal,
             )
-            info = await self._call_bridge(
-                {"action": "get_tab_info", "window_id": target_win, "tab_index": target_tab},
-                15.0,
-            )
+            if wait_res.get("url"):
+                info = {
+                    "window_id": wait_res.get("window_id", target_win),
+                    "tab_index": wait_res.get("tab_index", target_tab),
+                    "url": wait_res.get("url", ""),
+                    "title": wait_res.get("title", ""),
+                }
+            else:
+                info = await self._call_bridge(
+                    {"action": "get_tab_info", "window_id": target_win, "tab_index": target_tab},
+                    15.0,
+                )
 
         return {
             "window_id": info["window_id"],
@@ -1597,12 +1697,16 @@ class SafariClient:
         js_condition: str | None = None,
         min_text: int | None = None,
         load: bool = False,
+        focus: bool = False,
         timeout_seconds: float = 10.0,
         poll_interval_seconds: float = 0.25,
         window_id: int | None = None,
         tab_index: int | None = None,
         ignore_transient_errors: bool = False,
+        _url_not_equal: str | None = None,
     ) -> dict[str, Any]:
+        if focus:
+            self._assert_writable("focus_tab")
         if min_text is not None and min_text < 1:
             raise SafariValidationError("min_text must be at least 1.")
         if not any(
@@ -1627,35 +1731,71 @@ class SafariClient:
 
         target_win = window_id
         target_tab = tab_index
-        initial_url: str | None = None
+        initial_url: str | None = _url_not_equal
         if url_changed:
             tab_info = await self._assert_tab_allowed(window_id, tab_index)
             initial_url = str(tab_info.get("url", ""))
             target_win = int(tab_info["window_id"])
             target_tab = int(tab_info["tab_index"])
 
+        needs_dom = bool(selector or selector_gone)
+        wait_args: dict[str, Any] = {
+            "text": text,
+            "textGone": text_gone,
+            "selector": selector,
+            "selectorGone": selector_gone,
+            "urlContains": url_contains,
+            "urlNotEqual": initial_url,
+            "minText": min_text,
+            "load": load,
+        }
+        lightweight_code = None if needs_dom else wrap_lightweight_wait_check(wait_args)
+
         timeout = min(max(timeout_seconds, 0.5), 60.0)
         interval = min(max(poll_interval_seconds, 0.1), 2.0)
         deadline = time.monotonic() + timeout
         last_state: dict[str, Any] = {}
+        need_focus = focus
 
         while True:
             try:
-                data, meta = await self.run_dom(
-                    "wait_check",
-                    {
-                        "text": text,
-                        "textGone": text_gone,
-                        "selector": selector,
-                        "selectorGone": selector_gone,
-                        "urlContains": url_contains,
-                        "urlNotEqual": initial_url,
-                        "minText": min_text,
-                        "load": load,
-                    },
-                    window_id=target_win,
-                    tab_index=target_tab,
-                )
+                if lightweight_code is not None:
+                    meta = await self._run_js(
+                        lightweight_code,
+                        window_id=target_win,
+                        tab_index=target_tab,
+                        focus=need_focus,
+                        include_meta=False,
+                    )
+                    need_focus = False
+                    raw = meta.get("result")
+                    if raw is None or raw == "":
+                        raise SafariError(
+                            "Safari could not execute JavaScript in this tab "
+                            "(Start Page, PDF viewer, or restricted page). "
+                            "Navigate to a web page first."
+                        )
+                    if not isinstance(raw, str):
+                        raise SafariError(f"Unexpected wait response type: {type(raw).__name__}")
+                    try:
+                        envelope = json.loads(raw)
+                    except json.JSONDecodeError as exc:
+                        raise SafariError(f"Malformed wait response: {raw[:200]}") from exc
+                    if not envelope.get("ok"):
+                        raise _classify_dom_error(
+                            str(envelope.get("error") or "Wait check failed.")
+                        )
+                    data = envelope["data"]
+                else:
+                    data, meta = await self.run_dom(
+                        "wait_check",
+                        wait_args,
+                        window_id=target_win,
+                        tab_index=target_tab,
+                        focus=need_focus,
+                        include_meta=False,
+                    )
+                    need_focus = False
                 target_win = meta["window_id"]
                 target_tab = meta["tab_index"]
                 last_state = data
@@ -1702,10 +1842,12 @@ class SafariClient:
         *,
         window_id: int | None,
         tab_index: int | None,
+        focus: bool = False,
     ) -> dict[str, Any]:
         raw: Any = None
         meta: dict[str, Any] = {}
         order = (False, True) if _looks_like_js_statements(stripped) else (True, False)
+        need_focus = focus
         for as_expr in order:
             wrapped = wrap_eval_js(stripped, as_expression=as_expr)
             meta = await self._run_js(
@@ -1713,7 +1855,9 @@ class SafariClient:
                 window_id=window_id,
                 tab_index=tab_index,
                 timeout=30.0,
+                focus=need_focus,
             )
+            need_focus = False
             raw = meta.get("result")
             if isinstance(raw, str) and raw:
                 break
@@ -1750,16 +1894,21 @@ class SafariClient:
         job_id: str,
         timeout_seconds: float,
         poll_interval_seconds: float = 0.15,
+        focus: bool = False,
     ) -> dict[str, Any]:
         raw: Any = None
         meta: dict[str, Any] = {}
+        need_focus = focus
         for script in start_scripts:
             meta = await self._run_js(
                 script,
                 window_id=window_id,
                 tab_index=tab_index,
                 timeout=30.0,
+                focus=need_focus,
+                include_meta=False,
             )
+            need_focus = False
             raw = meta.get("result")
             if isinstance(raw, str) and raw:
                 break
@@ -1775,6 +1924,12 @@ class SafariClient:
         timeout = min(max(timeout_seconds, 0.5), 120.0)
         deadline = time.monotonic() + timeout
         poll_code = wrap_poll_async_job(job_id)
+
+        # Let microtasks/short timers settle before first poll, then step backoff up to 0.5s.
+        initial_delay = min(0.08, poll_interval_seconds, max(0.0, deadline - time.monotonic()))
+        if initial_delay > 0:
+            await asyncio.sleep(initial_delay)
+        delay = max(0.05, poll_interval_seconds)
 
         while True:
             poll_meta = await self._run_js(
@@ -1803,9 +1958,11 @@ class SafariClient:
                     "result": envelope.get("data"),
                 }
 
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise SafariTimeoutError(f"Async JavaScript timed out after {timeout:.1f}s.")
-            await asyncio.sleep(poll_interval_seconds)
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 1.5, 0.5)
 
     async def eval_js(
         self,
@@ -1815,6 +1972,7 @@ class SafariClient:
         timeout_seconds: float = 15.0,
         window_id: int | None = None,
         tab_index: int | None = None,
+        focus: bool = False,
     ) -> dict[str, Any]:
         self._assert_writable("eval_js")
         if not is_eval_js_allowed():
@@ -1828,6 +1986,7 @@ class SafariClient:
                 stripped,
                 window_id=window_id,
                 tab_index=tab_index,
+                focus=focus,
             )
 
         job_id = uuid.uuid4().hex
@@ -1840,6 +1999,7 @@ class SafariClient:
             ],
             job_id=job_id,
             timeout_seconds=timeout_seconds,
+            focus=focus,
         )
 
     async def download(

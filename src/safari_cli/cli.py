@@ -499,6 +499,16 @@ def cmd_wait(
         bool,
         typer.Option("--load", help="Wait until document.readyState == 'complete'."),
     ] = False,
+    focus: Annotated[
+        bool,
+        typer.Option(
+            "--focus",
+            help=(
+                "Silently activate the target tab inside its window (like `focus --no-front`) "
+                "before polling."
+            ),
+        ),
+    ] = False,
     timeout: Annotated[
         float,
         typer.Option("--timeout", help="Maximum seconds to wait (0.5..60)."),
@@ -521,6 +531,7 @@ def cmd_wait(
             js_condition=js,
             min_text=min_text,
             load=load,
+            focus=focus,
             timeout_seconds=timeout,
             window_id=wid,
             tab_index=tidx,
@@ -765,6 +776,16 @@ def cmd_eval(
         bool,
         typer.Option("--await", help="Run inside an async IIFE and poll until Promise settles."),
     ] = False,
+    focus: Annotated[
+        bool,
+        typer.Option(
+            "--focus",
+            help=(
+                "Silently activate the target tab inside its window (like `focus --no-front`) "
+                "before evaluating."
+            ),
+        ),
+    ] = False,
     raw: Annotated[
         bool,
         typer.Option(
@@ -810,6 +831,7 @@ def cmd_eval(
             timeout_seconds=timeout,
             window_id=wid,
             tab_index=tidx,
+            focus=focus,
         ),
         text=text,
     )

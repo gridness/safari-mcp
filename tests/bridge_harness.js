@@ -22,13 +22,17 @@ function makeTab(index, title, url) {
     _index: index,
     _title: title,
     _url: url,
+    _nameCalls: 0,
+    _urlCalls: 0,
     index() {
       return this._index;
     },
     name() {
+      this._nameCalls += 1;
       return this._title;
     },
     url() {
+      this._urlCalls += 1;
       return this._url;
     },
     close() {
@@ -82,13 +86,22 @@ function makeWindow(id, index, tabs, activeIdx = 0) {
     },
   });
 
-  // Support JXA `win.tabs.push(tab)` and `win.tabs()` both working on `win.tabs`.
+  // Support JXA `win.tabs.push(tab)`, `win.tabs()`, `win.tabs.name()`, and `win.tabs.url()`.
   function tabsProp() {
     return tabList.slice();
   }
   tabsProp.push = function push(newTab) {
     newTab._index = tabList.length + 1;
     tabList.push(newTab);
+  };
+  Object.defineProperty(tabsProp, "name", {
+    configurable: true,
+    value: function batchNames() {
+      return tabList.map((t) => t._title);
+    },
+  });
+  tabsProp.url = function batchUrls() {
+    return tabList.map((t) => t._url);
   };
   win.tabs = tabsProp;
 
@@ -100,6 +113,8 @@ function runBridge(payload, env) {
   const safariActivations = [];
   const prevAppActivations = [];
   const jsCalls = [];
+  let windowsListCalls = 0;
+  let windowsByIdCalls = 0;
 
   const prevAppObj = env.frontmostBundleId
     ? {
@@ -109,6 +124,28 @@ function runBridge(payload, env) {
         },
       }
     : null;
+
+  function windowsProp() {
+    windowsListCalls += 1;
+    return env.getWindows();
+  }
+  if (env.supportById !== false) {
+    windowsProp.byId = function byId(id) {
+      windowsByIdCalls += 1;
+      const found = env.getWindows().find((w) => w._id === Number(id));
+      if (found) {
+        return found;
+      }
+      // Mimic JXA lazy specifier that throws -1728 on access.
+      return {
+        tabs() {
+          const err = new Error("Can't get object.");
+          err.errorNumber = -1728;
+          throw err;
+        },
+      };
+    };
+  }
 
   const safari = {
     _running: env.running !== false,
@@ -122,9 +159,7 @@ function runBridge(payload, env) {
     activate() {
       safariActivations.push(true);
     },
-    windows() {
-      return env.getWindows();
-    },
+    windows: windowsProp,
     doJavaScript(code, opts) {
       jsCalls.push({ code, tab: opts && opts.in });
       if (env.onDoJavaScript) return env.onDoJavaScript(code, opts && opts.in);
@@ -189,6 +224,8 @@ function runBridge(payload, env) {
     prevAppActivations,
     delayCalls,
     jsCalls,
+    windowsListCalls,
+    windowsByIdCalls,
   };
 }
 
@@ -447,6 +484,141 @@ let passed = 0;
   );
   assert.equal(r5.response.ok, true);
   assert.equal(r5.jsCalls.length, 1);
+  passed++;
+}
+
+// 10. windows.byId fast path skips full window enumeration & include_meta=false skips tab.name()
+{
+  const t1 = makeTab(1, "One", "https://one.example/");
+  const t2 = makeTab(2, "Two", "https://two.example/");
+  const w1 = makeWindow(484, 1, [t1]);
+  const w2 = makeWindow(500, 2, [t2]);
+  const emptyWin = makeWindow(600, 3, []);
+
+  const rFast = runBridge(
+    { action: "run_js", window_id: 500, tab_index: 1, code: "1+1", include_meta: false },
+    { getWindows: () => [w1, w2, emptyWin] }
+  );
+  assert.equal(rFast.response.ok, true);
+  assert.equal(rFast.windowsByIdCalls, 1);
+  assert.equal(rFast.windowsListCalls, 0);
+  assert.equal(t2._nameCalls, 0);
+  assert.equal(t2._urlCalls, 1);
+
+  const rMissing = runBridge(
+    { action: "run_js", window_id: 999, tab_index: 1, code: "1+1" },
+    { getWindows: () => [w1, w2] }
+  );
+  assert.equal(rMissing.response.ok, false);
+  assert.equal(rMissing.response.code, "WINDOW_NOT_FOUND");
+
+  const rEmpty = runBridge(
+    { action: "run_js", window_id: 600, tab_index: 1, code: "1+1" },
+    { getWindows: () => [w1, emptyWin] }
+  );
+  assert.equal(rEmpty.response.ok, false);
+  assert.equal(rEmpty.response.code, "WINDOW_NOT_FOUND");
+  passed++;
+}
+
+// 11. list_tabs batches win.tabs.name()/url() without per-tab Apple Events
+{
+  const t1 = makeTab(1, "Alpha", "https://alpha.example/");
+  const t2 = makeTab(2, "Beta", "https://beta.example/");
+  const w1 = makeWindow(484, 1, [t1, t2], 1);
+
+  const r = runBridge({ action: "list_tabs" }, { getWindows: () => [w1] });
+  assert.equal(r.response.ok, true);
+  assert.equal(r.response.data.windows[0].tabs.length, 2);
+  assert.equal(r.response.data.windows[0].tabs[1].active, true);
+  assert.equal(r.response.data.windows[0].tabs[1].title, "Beta");
+  assert.equal(t1._nameCalls, 0);
+  assert.equal(t1._urlCalls, 0);
+  assert.equal(t2._nameCalls, 0);
+  assert.equal(t2._urlCalls, 0);
+  passed++;
+}
+
+// 12. run_js with focus=true switches tab silently (no raise/activate) AFTER policy check
+{
+  const t1 = makeTab(1, "Active", "https://ok.example/1");
+  const t2 = makeTab(2, "Bg", "https://ok.example/2");
+  const t3 = makeTab(3, "Blocked", "https://secret.bank/vault");
+  const bgWin = makeWindow(500, 2, [t1, t2, t3], 0);
+  const envPolicy = {
+    block_rules: [{ host: "secret.bank", path_prefix: "", source: "env", display: "secret.bank" }],
+    allow_rules: [],
+  };
+
+  // Blocked tab is rejected before switching currentTab
+  const rBlk = runBridge(
+    { action: "run_js", window_id: 500, tab_index: 3, code: "1+1", focus: true, policy: envPolicy },
+    { getWindows: () => [bgWin] }
+  );
+  assert.equal(rBlk.response.ok, false);
+  assert.equal(rBlk.response.code, "BLOCKED_DOMAIN");
+  assert.equal(bgWin._tabWrites.length, 0);
+  assert.equal(rBlk.jsCalls.length, 0);
+
+  // Allowed background tab switches silently without raising window or activating Safari
+  const rOk = runBridge(
+    { action: "run_js", window_id: 500, tab_index: 2, code: "1+1", focus: true, policy: envPolicy },
+    { getWindows: () => [bgWin] }
+  );
+  assert.equal(rOk.response.ok, true);
+  assert.equal(bgWin._tabWrites.length, 1);
+  assert.equal(bgWin._indexWrites.length, 0);
+  assert.equal(rOk.safariActivations.length, 0);
+  assert.equal(rOk.jsCalls.length, 1);
+  passed++;
+}
+
+// 13. close_tabs by window_id closes all tabs highest-to-lowest in 1 call
+{
+  const closeOrder = [];
+  const t1 = makeTab(1, "One", "https://one.example/");
+  const t2 = makeTab(2, "Two", "https://two.example/");
+  const t3 = makeTab(3, "Three", "https://three.example/");
+  t1.close = () => closeOrder.push(1);
+  t2.close = () => closeOrder.push(2);
+  t3.close = () => closeOrder.push(3);
+  const w = makeWindow(700, 2, [t1, t2, t3]);
+
+  const r = runBridge({ action: "close_tabs", window_id: 700 }, { getWindows: () => [w] });
+  assert.equal(r.response.ok, true);
+  assert.equal(r.response.data.closed_count, 3);
+  assert.deepEqual(closeOrder, [3, 2, 1]);
+  assert.equal(r.windowsByIdCalls, 1);
+  assert.equal(r.windowsListCalls, 0);
+
+  const rMissing = runBridge({ action: "close_tabs", window_id: 999 }, { getWindows: () => [w] });
+  assert.equal(rMissing.response.ok, true);
+  assert.equal(rMissing.response.data.closed_count, 0);
+  passed++;
+}
+
+// 14. navigate_url returns previous_url for stale-page guard
+{
+  const t1 = makeTab(1, "Old", "https://old.example/search");
+  let writtenUrl = null;
+  Object.defineProperty(t1, "url", {
+    get() {
+      return () => t1._url;
+    },
+    set(val) {
+      writtenUrl = val;
+      t1._url = val;
+    },
+  });
+  const w = makeWindow(484, 1, [t1]);
+  const r = runBridge(
+    { action: "navigate_url", window_id: 484, tab_index: 1, url: "https://new.example/item" },
+    { getWindows: () => [w] }
+  );
+  assert.equal(r.response.ok, true);
+  assert.equal(writtenUrl, "https://new.example/item");
+  assert.equal(r.response.data.previous_url, "https://old.example/search");
+  assert.equal(r.response.data.url, "https://new.example/item");
   passed++;
 }
 

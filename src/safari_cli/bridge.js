@@ -189,6 +189,30 @@ ObjC.import("AppKit");
   }
 
   function resolveWindow(safari, windowId) {
+    if (windowId !== undefined && windowId !== null) {
+      const targetId = Number(windowId);
+      if (safari.windows && typeof safari.windows.byId === "function") {
+        let win = null;
+        let tabs = null;
+        try {
+          win = safari.windows.byId(targetId);
+          tabs = win.tabs();
+        } catch (err) {
+          if (err && Number(err.errorNumber) === -1743) {
+            throw err;
+          }
+          tabs = null;
+        }
+        if (win && tabs && tabs.length > 0) {
+          return { win, id: targetId, index: 0, tabs };
+        }
+        throw makeError(
+          "WINDOW_NOT_FOUND",
+          `Safari window ${windowId} not found. Run \`safari tabs\` to inspect open windows.`
+        );
+      }
+    }
+
     const windows = getBrowserWindows(safari);
     if (windows.length === 0) {
       throw makeError(
@@ -209,7 +233,8 @@ ObjC.import("AppKit");
     return windows[0];
   }
 
-  function resolveTab(safari, windowId, tabIndex) {
+  function resolveTab(safari, windowId, tabIndex, options) {
+    const opts = options || {};
     const entry = resolveWindow(safari, windowId);
     const tabs = entry.tabs;
     let tab;
@@ -238,9 +263,43 @@ ObjC.import("AppKit");
       window_id: entry.id,
       tab,
       tab_index: resolvedIndex,
+      title: opts.skipTitle ? "" : String(safeCall(() => tab.name(), "")),
+      url: opts.skipUrl ? "" : String(safeCall(() => tab.url(), "")),
+    };
+  }
+
+  function readWindowTabMeta(entry) {
+    const count = entry.tabs.length;
+    if (
+      entry.win &&
+      entry.win.tabs &&
+      typeof entry.win.tabs.name === "function" &&
+      typeof entry.win.tabs.url === "function"
+    ) {
+      const names = safeCall(() => entry.win.tabs.name(), null);
+      const urls = safeCall(() => entry.win.tabs.url(), null);
+      if (
+        Array.isArray(names) &&
+        Array.isArray(urls) &&
+        names.length === count &&
+        urls.length === count
+      ) {
+        const items = [];
+        for (let i = 0; i < count; i++) {
+          items.push({
+            tab_index: i + 1,
+            title: String(names[i] || ""),
+            url: String(urls[i] || ""),
+          });
+        }
+        return items;
+      }
+    }
+    return entry.tabs.map((tab, tIdx) => ({
+      tab_index: safeCall(() => Number(tab.index()), tIdx + 1),
       title: String(safeCall(() => tab.name(), "")),
       url: String(safeCall(() => tab.url(), "")),
-    };
+    }));
   }
 
   function normalizeBounds(raw) {
@@ -260,15 +319,12 @@ ObjC.import("AppKit");
     const result = windows.map((entry, idx) => {
       const current = safeCall(() => entry.win.currentTab(), null);
       const currentIdx = current ? safeCall(() => Number(current.index()), -1) : -1;
-      const tabItems = entry.tabs.map((tab, tIdx) => {
-        const tabIndex = safeCall(() => Number(tab.index()), tIdx + 1);
-        return {
-          tab_index: tabIndex,
-          active: tabIndex === currentIdx,
-          title: String(safeCall(() => tab.name(), "")),
-          url: String(safeCall(() => tab.url(), "")),
-        };
-      });
+      const tabItems = readWindowTabMeta(entry).map((meta) => ({
+        tab_index: meta.tab_index,
+        active: meta.tab_index === currentIdx,
+        title: meta.title,
+        url: meta.url,
+      }));
       return {
         window_id: entry.id,
         frontmost: idx === 0,
@@ -424,6 +480,38 @@ ObjC.import("AppKit");
 
   function closeTabs(safari, payload) {
     requireSafariRunning(safari);
+    if (
+      payload.window_id !== undefined &&
+      payload.window_id !== null &&
+      !Array.isArray(payload.targets)
+    ) {
+      let entry;
+      try {
+        entry = resolveWindow(safari, payload.window_id);
+      } catch (err) {
+        if (err && (err.code === "WINDOW_NOT_FOUND" || err.code === "NO_WINDOWS")) {
+          return { closed_count: 0, closed: [] };
+        }
+        throw err;
+      }
+      const meta = readWindowTabMeta(entry);
+      const closed = [];
+      for (let i = entry.tabs.length - 1; i >= 0; i--) {
+        const item = meta[i] || { tab_index: i + 1, title: "", url: "" };
+        closed.push({
+          window_id: entry.id,
+          tab_index: item.tab_index,
+          title: item.title,
+          url: item.url,
+        });
+        entry.tabs[i].close();
+      }
+      return {
+        closed_count: closed.length,
+        closed,
+      };
+    }
+
     const targets = Array.isArray(payload.targets) ? payload.targets : [];
     const byWindow = new Map();
     for (let i = 0; i < targets.length; i++) {
@@ -505,13 +593,15 @@ ObjC.import("AppKit");
 
   function navigateUrl(safari, payload) {
     requireSafariRunning(safari);
-    const target = resolveTab(safari, payload.window_id, payload.tab_index);
+    const target = resolveTab(safari, payload.window_id, payload.tab_index, { skipTitle: true });
+    const prevUrl = target.url;
     target.tab.url = payload.url;
     return {
       window_id: target.window_id,
       tab_index: target.tab_index,
+      previous_url: prevUrl,
       url: payload.url,
-      title: String(safeCall(() => target.tab.name(), "")),
+      title: "",
     };
   }
 
@@ -528,14 +618,22 @@ ObjC.import("AppKit");
 
   function runJs(safari, payload) {
     requireSafariRunning(safari);
-    const target = resolveTab(safari, payload.window_id, payload.tab_index);
+    const includeMeta = payload.include_meta !== false;
+    const target = resolveTab(safari, payload.window_id, payload.tab_index, { skipTitle: true });
     assertUrlPolicy(target.url, payload.policy);
+    if (payload.focus === true) {
+      const current = safeCall(() => target.win.currentTab(), null);
+      const currentIdx = current ? safeCall(() => Number(current.index()), -1) : -1;
+      if (currentIdx !== target.tab_index) {
+        target.win.currentTab = target.tab;
+      }
+    }
     const raw = safari.doJavaScript(payload.code, { in: target.tab });
     return {
       window_id: target.window_id,
       tab_index: target.tab_index,
-      title: String(safeCall(() => target.tab.name(), target.title)),
-      url: String(safeCall(() => target.tab.url(), target.url)),
+      title: includeMeta ? String(safeCall(() => target.tab.name(), "")) : "",
+      url: includeMeta ? String(safeCall(() => target.tab.url(), target.url)) : target.url,
       result: raw === undefined ? null : raw,
     };
   }

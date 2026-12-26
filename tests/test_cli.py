@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +117,24 @@ def _make_mock_client(calls: list[dict[str, Any]]) -> SafariClient:
                 "url": "https://example.com/",
             }
         if action == "close_tabs":
+            if payload.get("window_id") is not None and not payload.get("targets"):
+                return {
+                    "closed_count": 2,
+                    "closed": [
+                        {
+                            "window_id": payload["window_id"],
+                            "tab_index": 2,
+                            "title": "Docs",
+                            "url": "https://docs.example.com/guide",
+                        },
+                        {
+                            "window_id": payload["window_id"],
+                            "tab_index": 1,
+                            "title": "Example",
+                            "url": "https://example.com/",
+                        },
+                    ],
+                }
             return {
                 "closed_count": len(payload.get("targets") or []),
                 "closed": [
@@ -226,7 +245,7 @@ def _make_mock_client(calls: list[dict[str, Any]]) -> SafariClient:
                         }
                     ),
                 }
-            if 'dispatch("wait_check"' in code:
+            if 'dispatch("wait_check"' in code or "const __a = " in code:
                 return {
                     "window_id": wid,
                     "tab_index": tidx,
@@ -552,7 +571,9 @@ def test_interactions_devtools_storage_dialog(
     commands: list[tuple[list[str], str | None]] = [
         (["nav", "example.com", "--no-wait"], None),
         (["nav", "--back", "--no-wait"], None),
-        (["wait", "--has-text", "Hello", "--min-text", "50", "--load"], None),
+        (["wait", "--has-text", "Hello", "--min-text", "50", "--load", "--focus"], None),
+        (["eval", "--focus", "document.title"], None),
+        (["close-tabs", "-w", "101"], None),
         (["click", "e1", "--double", "--mod", "meta"], None),
         (["fill", "e2", "alice@example.com", "--submit"], None),
         (["fill", "--selector", "#q", "search term", "--type"], None),
@@ -700,3 +721,62 @@ def test_skill_lifecycle(tmp_path: Path) -> None:
     assert uninst.exit_code == 0
     assert json.loads(uninst.stdout)["results"][0]["removed"] is True
     assert not skill_file.exists()
+
+
+def test_skill_md_commands_and_flags_match_schema() -> None:
+    schema_res = runner.invoke(app, ["schema"])
+    assert schema_res.exit_code == 0
+    schema = json.loads(schema_res.stdout)
+
+    cmd_opts: dict[str, set[str]] = {}
+    for entry in schema["commands"]:
+        opts: set[str] = set()
+        for param in entry["params"]:
+            opts.update(param.get("opts") or [])
+        cmd_opts[entry["command"]] = opts
+
+    skill_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "safari_cli"
+        / "skills"
+        / "safari"
+        / "SKILL.md"
+    )
+    text = skill_path.read_text(encoding="utf-8")
+
+    # Key high-leverage multi-tab / background flags stay documented in SKILL.md
+    for required_snippet in (
+        "--no-wait",
+        "--focus",
+        "close-tabs",
+        "tabs [-w ID]",
+        "-w ID",
+    ):
+        assert required_snippet in text, f"Missing {required_snippet!r} in SKILL.md"
+
+    # Every `safari <cmd> ...` invocation in SKILL.md must reference valid commands and --flags
+    subgroups = {"window", "devtools", "storage", "dialog", "skill"}
+    for line in text.splitlines():
+        for match in re.finditer(r"`(safari [^`]+)`", line):
+            snippet = match.group(1)
+            tokens = re.findall(r"--[a-z][a-z0-9-]*|[a-z][a-z0-9-]*", snippet)
+            if len(tokens) < 2 or tokens[1] in {"cmd", "status"}:
+                continue
+            cmd = tokens[1]
+            if cmd in subgroups and len(tokens) > 2 and not tokens[2].startswith("-"):
+                candidate = f"{cmd} {tokens[2]}"
+                if candidate in cmd_opts:
+                    cmd = candidate
+            if cmd not in cmd_opts:
+                continue
+            valid_opts = cmd_opts[cmd]
+            for flag in re.findall(r"--[a-z][a-z0-9-]*", snippet):
+                if flag == "--help":
+                    continue
+                # Stop checking after pipes or chained commands inside the same backtick span
+                after_cmd = snippet.split("&&")[0].split("|")[0].split(",")[0]
+                if flag in after_cmd:
+                    assert flag in valid_opts, (
+                        f"Unknown flag {flag!r} for `safari {cmd}` in SKILL.md: {snippet}"
+                    )

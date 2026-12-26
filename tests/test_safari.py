@@ -13,6 +13,7 @@ import base64
 import io
 import json
 import plistlib
+import re
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from safari_cli.policy import (
     SCREEN_TIME_PLIST_ENV,
 )
 from safari_cli.safari import (
+    DOM_ENGINE_VERSION,
     BlockedDomainError,
     ReadOnlyModeError,
     SafariClient,
@@ -748,6 +750,7 @@ async def test_eval_js_disabled_by_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def test_wait_polls_with_url_changed_and_js_condition() -> None:
     polls = 0
+    wait_code_lens: list[int] = []
 
     async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         nonlocal polls
@@ -755,8 +758,9 @@ async def test_wait_polls_with_url_changed_and_js_condition() -> None:
             return {"window_id": 5, "tab_index": 1, "title": "App", "url": "https://example.com/a"}
         if payload["action"] == "run_js":
             code = payload["code"]
-            if 'dispatch("wait_check"' in code:
+            if "const __a = " in code:
                 polls += 1
+                wait_code_lens.append(len(code))
                 ready = polls >= 2
                 return {
                     "window_id": 5,
@@ -797,6 +801,8 @@ async def test_wait_polls_with_url_changed_and_js_condition() -> None:
     assert res["ready"] is True
     assert res["url"] == "https://example.com/b"
     assert polls == 2
+    # Non-selector wait uses compact JS without 75KB dom.js
+    assert all(n < 2000 for n in wait_code_lens)
 
 
 async def test_screenshot_full_page_annotate_and_tab_restore() -> None:
@@ -951,3 +957,202 @@ async def test_download_authenticated_url_and_page_markdown(
     exp = await client.download(str(md_dest), source="page_markdown", reader_mode=True)
     assert exp["saved"] is True
     assert "# Hello" in md_dest.read_text(encoding="utf-8")
+
+
+def test_dom_engine_version_matches_dom_js() -> None:
+    dom_path = Path(__file__).resolve().parents[1] / "src" / "safari_cli" / "dom.js"
+    match = re.search(r"const ENGINE_VERSION\s*=\s*(\d+);", dom_path.read_text(encoding="utf-8"))
+    assert match is not None
+    assert int(match.group(1)) == DOM_ENGINE_VERSION
+
+
+async def test_navigate_waits_for_url_change_and_skips_redundant_get_tab_info() -> None:
+    actions: list[str] = []
+    wait_codes: list[str] = []
+    polls = 0
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        nonlocal polls
+        action = payload["action"]
+        actions.append(action)
+        if action == "navigate_url":
+            return {
+                "window_id": 10,
+                "tab_index": 2,
+                "previous_url": "https://old.example/search",
+                "url": payload["url"],
+                "title": "",
+            }
+        if action == "run_js":
+            wait_codes.append(payload["code"])
+            polls += 1
+            if polls == 1:
+                # Old page still readyState=complete before navigation commits
+                return {
+                    "window_id": 10,
+                    "tab_index": 2,
+                    "title": "",
+                    "url": "https://old.example/search",
+                    "result": json.dumps(
+                        {
+                            "ok": True,
+                            "data": {
+                                "ready": False,
+                                "readyState": "complete",
+                                "url": "https://old.example/search",
+                                "title": "Old",
+                            },
+                        }
+                    ),
+                }
+            return {
+                "window_id": 10,
+                "tab_index": 2,
+                "title": "",
+                "url": "https://new.example/product/1",
+                "result": json.dumps(
+                    {
+                        "ok": True,
+                        "data": {
+                            "ready": True,
+                            "readyState": "complete",
+                            "url": "https://new.example/product/1",
+                            "title": "New Product",
+                        },
+                    }
+                ),
+            }
+        raise AssertionError(f"Unexpected action (e.g. redundant get_tab_info): {payload}")
+
+    client = SafariClient(runner=runner)
+    res = await client.navigate(
+        url="https://new.example/product/1",
+        window_id=10,
+        tab_index=2,
+        wait_until_loaded=True,
+    )
+    assert res["url"] == "https://new.example/product/1"
+    assert res["title"] == "New Product"
+    assert actions == ["navigate_url", "run_js", "run_js"]
+    assert "get_tab_info" not in actions
+    assert '"urlNotEqual": "https://old.example/search"' in wait_codes[0]
+    assert len(wait_codes[0]) < 2000
+
+
+async def test_wait_selector_vs_lightweight_and_inline_focus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_payloads: list[dict[str, Any]] = []
+    polls = 0
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        nonlocal polls
+        seen_payloads.append(payload)
+        code = payload["code"]
+        if "const __a = " in code or 'dispatch("wait_check"' in code:
+            polls += 1
+            ready = polls >= 2 or 'dispatch("wait_check"' in code
+            return {
+                "window_id": 8,
+                "tab_index": 3,
+                "title": "",
+                "url": "https://shop.example/",
+                "result": json.dumps(
+                    {
+                        "ok": True,
+                        "data": {
+                            "ready": ready,
+                            "readyState": "complete",
+                            "url": "https://shop.example/",
+                            "title": "Shop",
+                        },
+                    }
+                ),
+            }
+        return {
+            "window_id": 8,
+            "tab_index": 3,
+            "title": "Shop",
+            "url": "https://shop.example/",
+            "result": json.dumps({"ok": True, "isUndefined": False, "data": "ok"}),
+        }
+
+    client = SafariClient(runner=runner)
+    await client.wait(min_text=100, focus=True, window_id=8, tab_index=3, poll_interval_seconds=0.1)
+    assert seen_payloads[0].get("focus") is True
+    assert seen_payloads[0].get("include_meta") is False
+    assert len(seen_payloads[0]["code"]) < 2000
+    assert "focus" not in seen_payloads[1]
+
+    # Selector wait still injects dom.js for querySelectorDeep
+    seen_payloads.clear()
+    await client.wait(selector=".card", focus=True, window_id=8, tab_index=3)
+    assert seen_payloads[0].get("focus") is True
+    assert len(seen_payloads[0]["code"]) > 10000
+
+    # eval_js forwards focus=True
+    seen_payloads.clear()
+    await client.eval_js("document.title", focus=True, window_id=8, tab_index=3)
+    assert seen_payloads[0].get("focus") is True
+
+    # wait(focus=True) respects SAFARI_READ_ONLY
+    monkeypatch.setenv(READ_ONLY_ENV, "true")
+    with pytest.raises(ReadOnlyModeError):
+        await client.wait(min_text=50, focus=True)
+
+
+async def test_close_tabs_window_only_single_bridge_call_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(BLOCKED_DOMAINS_ENV, "secret.bank")
+    monkeypatch.setenv(REDACT_BLOCKED_TABS_ENV, "true")
+    seen: list[dict[str, Any]] = []
+
+    async def runner(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        seen.append(payload)
+        action = payload["action"]
+        if action == "close_tabs":
+            return {
+                "closed_count": 2,
+                "closed": [
+                    {
+                        "window_id": 9,
+                        "tab_index": 2,
+                        "title": "Vault",
+                        "url": "https://secret.bank/acct",
+                    },
+                    {
+                        "window_id": 9,
+                        "tab_index": 1,
+                        "title": "Public",
+                        "url": "https://example.com/",
+                    },
+                ],
+            }
+        if action in ("focus_tab", "close_tab"):
+            return {
+                "window_id": 9,
+                "tab_index": 2,
+                "title": "Vault",
+                "url": "https://secret.bank/acct",
+            }
+        raise AssertionError(payload)
+
+    client = SafariClient(runner=runner)
+
+    # Window-only close_tabs skips list_tabs and uses 1 bridge call
+    closed = await client.close_tabs(window_id=9)
+    assert [p["action"] for p in seen] == ["close_tabs"]
+    assert seen[0]["window_id"] == 9
+    assert closed["closed"][0]["title"] == "[Blocked]"
+    assert closed["closed"][0]["url"] == ""
+    assert closed["closed"][1]["title"] == "Public"
+
+    # focus_tab and close_tab also redact blocked metadata when SAFARI_REDACT_BLOCKED_TABS=true
+    focused = await client.focus_tab(window_id=9, tab_index=2)
+    assert focused["title"] == "[Blocked]"
+    assert focused["url"] == ""
+
+    closed_one = await client.close_tab(window_id=9, tab_index=2)
+    assert closed_one["title"] == "[Blocked]"
+    assert closed_one["url"] == ""
